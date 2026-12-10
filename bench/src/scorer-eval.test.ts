@@ -2691,7 +2691,7 @@ test("diagnostic custody rejects dirty, stale and mismatched inputs before gener
     await close(upstream);
     await rm(dirty, { recursive: true, force: true });
   }
-}, 240_000);
+}, 120_000);
 
 
 test("real diff-file child retains authentic adjudication measurements through live reporting", async () => {
