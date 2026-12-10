@@ -1550,7 +1550,7 @@ fn stored_login_ignores_repository_and_environment_model_policy() {
 }
 
 #[tokio::test]
-async fn stored_login_ignores_command_line_model_and_reasoning_policy() {
+async fn stored_login_custom_server_preserves_local_model_and_reasoning_policy() {
     let server = MockServer::start().await;
     let stored_token = fixture_credential("command-stored-login");
     let endpoint_auth = fixture_credential("command-endpoint-auth");
@@ -1559,6 +1559,7 @@ async fn stored_login_ignores_command_line_model_and_reasoning_policy() {
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("authorization", format!("Bearer {stored_token}")))
+        .and(header("x-provider-auth", endpoint_auth.clone()))
         .respond_with(ResponseTemplate::new(200).set_body_json(response))
         .expect(1)
         .mount(&server)
@@ -1581,7 +1582,24 @@ async fn stored_login_ignores_command_line_model_and_reasoning_policy() {
         .unwrap(),
     )
     .unwrap();
+    std::fs::write(
+        dir.path().join(".postil.yaml"),
+        "model:\n  name: repository/model\n  reasoningEffort: minimal\n",
+    )
+    .unwrap();
     let diff = write_diff(dir.path());
+
+    let configured = isolated_postil()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("REVIEW_MODEL", "environment/model")
+        .env("REVIEW_REASONING_EFFORT", "medium")
+        .arg("config")
+        .assert()
+        .success();
+    let config_output = String::from_utf8(configured.get_output().stdout.clone()).unwrap();
+    assert!(config_output.contains("model.name: environment/model"));
+    assert!(config_output.contains("model.reasoningEffort: medium"));
 
     let assertion = isolated_postil()
         .current_dir(dir.path())
@@ -1589,14 +1607,16 @@ async fn stored_login_ignores_command_line_model_and_reasoning_policy() {
         .env("POSTIL_ALLOW_PRIVATE_API_BASE", "1")
         .env("POSTIL_ENDPOINT_AUTH_HEADER", "x-provider-auth")
         .env("POSTIL_ENDPOINT_AUTH_VALUE", endpoint_auth)
+        .env("REVIEW_MODEL", "environment/model")
+        .env("REVIEW_REASONING_EFFORT", "medium")
         .args([
             "review",
             "--model",
             "command/model",
             "--reasoning-effort",
-            "turbo",
+            "high",
             "--scorer-reasoning-effort",
-            "max",
+            "medium",
             "--diff-file",
         ])
         .arg(&diff)
@@ -1606,19 +1626,18 @@ async fn stored_login_ignores_command_line_model_and_reasoning_policy() {
 
     let requests = server.received_requests().await.unwrap();
     let body: Value = requests[0].body_json().unwrap();
-    assert_eq!(body["model"], "hosted/model");
-    assert_eq!(body["reasoning"], json!({"effort": "low"}));
+    assert_eq!(body["model"], "command/model");
+    assert_eq!(body["reasoning"], json!({"effort": "high"}));
     assert_eq!(body["max_tokens"], 8_000);
     assert_eq!(body["temperature"], 0.1);
     assert!(body.get("provider").is_none());
     assert!(body.get("response_format").is_none());
-    assert!(requests[0].headers.get("x-provider-auth").is_none());
+    assert!(requests[0].headers.get("x-provider-auth").is_some());
     let envelope: Value = serde_json::from_slice(&assertion.get_output().stdout).unwrap();
-    assert_eq!(envelope["modelUsed"], "cloud/current-model");
-    assert_eq!(envelope["modelUsage"][0]["model"], "cloud/current-model");
+    assert_eq!(envelope["modelUsed"], "command/model");
+    assert_eq!(envelope["modelUsage"][0]["model"], "command/model");
     let stderr = String::from_utf8(assertion.get_output().stderr.clone()).unwrap();
-    assert!(stderr.contains("ignoring --model, --reasoning-effort, --scorer-reasoning-effort"));
-    assert!(stderr.contains("hosted service selects model and reasoning settings"));
+    assert!(!stderr.contains("hosted service selects model and reasoning settings"));
 }
 
 #[tokio::test]

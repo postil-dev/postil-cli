@@ -1,13 +1,14 @@
 # Configuration
 
-With an explicit provider API key (BYOK), Postil resolves model settings in this order:
+With an explicit provider API key (BYOK) or a stored login for a custom endpoint, Postil resolves model settings in this order:
 
 1. Command-line flags
 2. Environment variables
 3. `.postil.yaml`, `.postil.yml`, or `.postil.json`
-4. Built-in defaults
+4. Stored login routing for a custom endpoint
+5. Built-in defaults
 
-With a stored `postil login` credential, the hosted service controls model, reasoning effort, and provider settings. Local model configuration, environment overrides, and model or effort flags are ignored with a warning. An explicit provider API key takes precedence over a stored login and enables local model settings.
+With a stored `postil login` credential for `https://postil.dev/api/inference/v1`, the hosted service controls model, reasoning effort, and provider settings. Local model configuration, environment overrides, and model or effort flags are ignored with a warning. An explicit provider API key takes precedence over a stored login and enables local model settings. Custom login endpoints preserve local overrides and renewable login authentication.
 
 Translated `.coderabbit.yaml` settings can supply review policy but do not select a model.
 
@@ -98,4 +99,4 @@ postil doctor
 
 `postil config` prints the resolved non-secret configuration and separate provenance for the model, reviewer reasoning effort, and scorer reasoning effort. `postil doctor` validates endpoint reachability, credential acceptance, and repository setup without printing credential values. Both commands identify renewable logins, access expiry, refresh inactivity expiry, and legacy access-only logins.
 
-With BYOK, use `--reasoning-effort` and `--scorer-reasoning-effort` for one review. These flags override the matching environment variables, which override `model.reasoningEffort` and `model.scorerReasoningEffort`. The built-in reviewer and scorer defaults are both `low`. Every request carries the resolved value, including retries and repair calls. Stored-login reviews use the hosted service's reasoning policy.
+With BYOK or a custom login endpoint, use `--reasoning-effort` and `--scorer-reasoning-effort` for one review. These flags override the matching environment variables, which override `model.reasoningEffort` and `model.scorerReasoningEffort`. The built-in reviewer and scorer defaults are both `low`. Every request carries the resolved value, including retries and repair calls. Stored-login reviews at the canonical Postil gateway use the hosted service's reasoning policy.

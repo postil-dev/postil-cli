@@ -1276,7 +1276,8 @@ impl Config {
         let _environment_guard = crate::test_env_lock().lock().unwrap();
         let mut cfg = Config::default();
         // Resolve credential origin before applying local model configuration.
-        // A stored login delegates inference policy to its issuing service.
+        // The canonical Postil gateway owns its inference policy. Custom
+        // login endpoints retain local model configuration.
         cfg.stored_login_authority = cfg.apply_stored_login_credential();
         if let Some(path) = explicit {
             let file = Self::read_postil_file(path)
@@ -1732,13 +1733,15 @@ impl Config {
         let Ok(Some(creds)) = credentials::read(&path) else {
             return false;
         };
+        let service_owns_policy = normalize_api_base(&creds.api_base)
+            .is_ok_and(|endpoint| endpoint == "https://postil.dev:443/api/inference/v1");
         self.api_base = creds.api_base;
         self.cascade.clear();
         if !creds.model.trim().is_empty() {
             self.model = creds.model;
             self.model_source = "stored login".to_string();
         }
-        true
+        service_owns_policy
     }
 
     pub(crate) fn uses_stored_login(&self) -> bool {
