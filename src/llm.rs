@@ -2928,11 +2928,16 @@ impl LlmClient {
             review_deadline,
             total_deadline,
         )?;
-        // Preflight assigns a slot from the real operation count and remaining
-        // phase budget. This default applies before a schedule is admitted.
-        client.review_model_timeout = Some(timeouts.request.min(Duration::from_secs(
-            crate::review::LARGE_DIFF_LLM_REQUEST_TIMEOUT_SECS,
-        )));
+        // Hosted price preflight replaces its initial wave slot with the
+        // admitted schedule. BYOK skips that preflight and uses the configured
+        // request budget, still bounded by the review and total deadlines.
+        client.review_model_timeout = Some(if crate::config::hosted_runtime_mode() {
+            timeouts.request.min(Duration::from_secs(
+                crate::review::LARGE_DIFF_LLM_REQUEST_TIMEOUT_SECS,
+            ))
+        } else {
+            timeouts.request
+        });
         Ok(client)
     }
 
@@ -7852,10 +7857,16 @@ mod tests {
     #[test]
     fn remote_budget_start_sets_default_total_deadline_when_env_is_unset() {
         let _lock = env_lock().lock().unwrap();
-        let _env = EnvRestore::capture(&[REQUEST_TIMEOUT_ENV, TOTAL_TIMEOUT_ENV, "POSTIL_API_KEY"]);
+        let _env = EnvRestore::capture(&[
+            REQUEST_TIMEOUT_ENV,
+            TOTAL_TIMEOUT_ENV,
+            "POSTIL_API_KEY",
+            "POSTIL_HOSTED_MODE",
+        ]);
         EnvRestore::remove(REQUEST_TIMEOUT_ENV);
         EnvRestore::remove(TOTAL_TIMEOUT_ENV);
         EnvRestore::set("POSTIL_API_KEY", "test-key");
+        EnvRestore::set("POSTIL_HOSTED_MODE", "0");
 
         let client = futures::executor::block_on(LlmClient::from_env_for_remote_review(
             &Config::default(),
@@ -7868,13 +7879,77 @@ mod tests {
         assert_eq!(
             client.review_model_timeout,
             Some(Duration::from_secs(
-                crate::review::LARGE_DIFF_LLM_REQUEST_TIMEOUT_SECS
+                crate::review::HOSTED_LLM_REQUEST_TIMEOUT_SECS
             ))
         );
         let remaining = client.remaining_budget(LlmPhase::Total).unwrap().unwrap();
 
         assert!(remaining <= Duration::from_secs(crate::review::HOSTED_LLM_TOTAL_TIMEOUT_SECS));
         assert!(remaining > Duration::from_secs(crate::review::HOSTED_LLM_TOTAL_TIMEOUT_SECS - 5));
+    }
+
+    #[test]
+    fn remote_byok_operation_uses_the_configured_request_budget() {
+        let _lock = env_lock().lock().unwrap();
+        let _env = EnvRestore::capture(&[
+            REQUEST_TIMEOUT_ENV,
+            TOTAL_TIMEOUT_ENV,
+            "POSTIL_API_KEY",
+            "POSTIL_HOSTED_MODE",
+        ]);
+        EnvRestore::set(REQUEST_TIMEOUT_ENV, "120");
+        EnvRestore::set(TOTAL_TIMEOUT_ENV, "300");
+        EnvRestore::set("POSTIL_API_KEY", "test-key");
+        EnvRestore::set("POSTIL_HOSTED_MODE", "0");
+        let started = Instant::now();
+        let client = futures::executor::block_on(LlmClient::from_env_for_remote_review(
+            &Config::default(),
+            started,
+            Duration::from_secs(240),
+            Duration::from_secs(360),
+            Duration::from_secs(540),
+        ))
+        .unwrap();
+        let operation = client.for_review_model_operation();
+        let remaining = operation
+            .remaining_budget(LlmPhase::Review)
+            .unwrap()
+            .unwrap();
+        assert!(remaining > Duration::from_secs(115));
+        assert!(remaining <= Duration::from_secs(120));
+        assert!(operation.total_deadline.unwrap() <= started + Duration::from_secs(300));
+    }
+
+    #[test]
+    fn remote_byok_operation_stays_inside_the_review_and_total_deadlines() {
+        let _lock = env_lock().lock().unwrap();
+        let _env = EnvRestore::capture(&[
+            REQUEST_TIMEOUT_ENV,
+            TOTAL_TIMEOUT_ENV,
+            "POSTIL_API_KEY",
+            "POSTIL_HOSTED_MODE",
+        ]);
+        EnvRestore::set(REQUEST_TIMEOUT_ENV, "120");
+        EnvRestore::set("POSTIL_API_KEY", "test-key");
+        EnvRestore::set("POSTIL_HOSTED_MODE", "0");
+        for (total, review, expected) in [(45, 360, 45), (300, 30, 30)] {
+            EnvRestore::set(TOTAL_TIMEOUT_ENV, &total.to_string());
+            let client = futures::executor::block_on(LlmClient::from_env_for_remote_review(
+                &Config::default(),
+                Instant::now(),
+                Duration::from_secs(240),
+                Duration::from_secs(review),
+                Duration::from_secs(540),
+            ))
+            .unwrap();
+            let operation = client.for_review_model_operation();
+            let remaining = operation
+                .remaining_budget(LlmPhase::Review)
+                .unwrap()
+                .unwrap();
+            assert!(remaining <= Duration::from_secs(expected));
+            assert!(remaining > Duration::from_secs(expected - 5));
+        }
     }
 
     /// Preflight prices a plan against the wave slot and then hands each
@@ -7901,14 +7976,18 @@ mod tests {
         let wave_slot = Duration::from_secs(crate::review::LARGE_DIFF_LLM_REQUEST_TIMEOUT_SECS);
 
         let build = || {
-            futures::executor::block_on(LlmClient::from_env_for_remote_review(
+            let mut client = futures::executor::block_on(LlmClient::from_env_for_remote_review(
                 &config,
                 Instant::now(),
                 Duration::from_secs(crate::review::HOSTED_LLM_REQUEST_TIMEOUT_SECS),
                 Duration::from_secs(review_budget),
                 Duration::from_secs(crate::review::HOSTED_LLM_TOTAL_TIMEOUT_SECS),
             ))
-            .unwrap()
+            .unwrap();
+            // Exercise the hosted pricing floor without requiring a managed
+            // provider profile in this deadline arithmetic fixture.
+            client.review_model_timeout = Some(wave_slot);
+            client
         };
 
         // Before preflight the priced wave slot stands, so a client that never
