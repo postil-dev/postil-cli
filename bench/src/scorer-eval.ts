@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { cases as fixtureInputs } from "../fixtures/cases";
 import { API_KEY_ENV_NAMES_TEXT, resolveApiKeyName } from "./api-key";
+import { readNamedGitBlobs } from "./git-batch-blobs";
 import {
   benchmarkCase,
   envelopeV1,
@@ -769,12 +770,10 @@ async function scorerEvalSourceAuthority(repositoryRoot = resolve(import.meta.di
   }
   const paths = Buffer.from(trackedOutput).toString("utf8").split("\0").filter(Boolean);
   if (paths.length === 0) throw new Error("scorer evaluator source bundle is empty");
-  const files = await Promise.all(paths.map(async (path) => {
-    const [worktreeContents, { stdout: committedContents }] = await Promise.all([
-      readFile(resolve(repositoryRoot, path)),
-      execFile("git", ["show", `${sourceSha}:${path}`], { ...gitOptions, encoding: "buffer" }),
-    ]);
-    const committed = Buffer.from(committedContents);
+  const committedContents = readNamedGitBlobs(repositoryRoot, paths.map((path) => `${sourceSha}:${path}`));
+  const files = await Promise.all(paths.map(async (path, index) => {
+    const worktreeContents = await readFile(resolve(repositoryRoot, path));
+    const committed = committedContents[index]!;
     assertScorerEvaluatorFileMatches(worktreeContents, committed);
     return { path, contents: committed };
   }));

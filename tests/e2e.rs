@@ -1334,6 +1334,8 @@ fn postil() -> Command {
 #[tokio::test]
 async fn transient_logout_failure_keeps_the_local_revocation_handle() {
     let server = MockServer::start().await;
+    let stored_token = fixture_credential("logout-stored-login");
+    let refresh_token = fixture_credential("logout-refresh");
     Mock::given(method("POST"))
         .and(path("/api/cli/logout"))
         .respond_with(ResponseTemplate::new(503))
@@ -1350,9 +1352,9 @@ async fn transient_logout_failure_keeps_the_local_revocation_handle() {
         serde_json::to_vec(&json!({
             "version": 3,
             "issuer": server.uri(),
-            "token": "pcli_e2e-access-not-a-real-secret",
+            "token": stored_token,
             "expiresAt": "2999-01-01T00:00:00.000Z",
-            "refreshToken": "fixture-e2e-refresh-not-a-credential",
+            "refreshToken": refresh_token,
             "refreshExpiresAt": "2999-12-01T00:00:00.000Z",
             "apiBase": "https://postil.dev/api/inference/v1",
             "org": "example",
@@ -1380,6 +1382,8 @@ async fn transient_logout_failure_keeps_the_local_revocation_handle() {
 #[tokio::test]
 async fn stored_login_refuses_an_api_base_override_before_network() {
     let server = MockServer::start().await;
+    let stored_token = fixture_credential("override-stored-login");
+    let refresh_token = fixture_credential("override-refresh");
     let dir = tempfile::tempdir().unwrap();
     let config_home = dir.path().join("config");
     let credentials_dir = config_home.join("postil");
@@ -1389,9 +1393,9 @@ async fn stored_login_refuses_an_api_base_override_before_network() {
         serde_json::to_vec(&json!({
             "version": 3,
             "issuer": "https://postil.dev",
-            "token": "pcli_e2e-access-not-a-real-secret",
+            "token": stored_token,
             "expiresAt": "2999-01-01T00:00:00.000Z",
-            "refreshToken": "fixture-e2e-refresh-not-a-credential",
+            "refreshToken": refresh_token,
             "refreshExpiresAt": "2999-12-01T00:00:00.000Z",
             "apiBase": "https://postil.dev/api/inference/v1",
             "org": "example",
@@ -1424,6 +1428,8 @@ async fn stored_login_refuses_an_api_base_override_before_network() {
 async fn explicit_byok_key_remains_valid_with_an_api_base_override() {
     let server = MockServer::start().await;
     let provider_key = fixture_credential("provider");
+    let stored_token = fixture_credential("byok-stored-login");
+    let refresh_token = fixture_credential("byok-refresh");
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("authorization", format!("Bearer {provider_key}")))
@@ -1446,9 +1452,9 @@ async fn explicit_byok_key_remains_valid_with_an_api_base_override() {
         serde_json::to_vec(&json!({
             "version": 3,
             "issuer": "https://postil.dev",
-            "token": "pcli_e2e-access-not-a-real-secret",
+            "token": stored_token,
             "expiresAt": "2999-01-01T00:00:00.000Z",
-            "refreshToken": "fixture-e2e-refresh-not-a-credential",
+            "refreshToken": refresh_token,
             "refreshExpiresAt": "2999-12-01T00:00:00.000Z",
             "apiBase": "https://postil.dev/api/inference/v1",
             "org": "example",
@@ -1465,11 +1471,173 @@ async fn explicit_byok_key_remains_valid_with_an_api_base_override() {
         .env("POSTIL_API_BASE", server.uri())
         .env("MODEL_API_KEY", provider_key)
         .env("POSTIL_DISABLE_SCORER", "1")
-        .args(["review", "--diff-file"])
+        .args([
+            "review",
+            "--model",
+            "byok/model",
+            "--reasoning-effort",
+            "high",
+            "--diff-file",
+        ])
         .arg(&diff)
         .args(["--output", "json"])
         .assert()
         .success();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: Value = requests[0].body_json().unwrap();
+    assert_eq!(body["model"], "byok/model");
+    assert_eq!(body["reasoning"], json!({"effort": "high"}));
+}
+
+#[test]
+fn stored_login_ignores_repository_and_environment_model_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let stored_token = fixture_credential("repository-stored-login");
+    let endpoint_auth = fixture_credential("repository-endpoint-auth");
+    let config_home = dir.path().join("config");
+    let credentials_dir = config_home.join("postil");
+    std::fs::create_dir_all(&credentials_dir).unwrap();
+    std::fs::write(
+        credentials_dir.join("credentials.json"),
+        serde_json::to_vec(&json!({
+            "version": 3,
+            "issuer": "https://postil.dev",
+            "token": stored_token,
+            "expiresAt": "2999-01-01T00:00:00.000Z",
+            "apiBase": "https://postil.dev/api/inference/v1",
+            "org": "example",
+            "model": "hosted/model"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".postil.yaml"),
+        "model:\n  name: repository/model\n  reasoningEffort: max\n  cascade: [repository/fallback]\n  scorer: repository/scorer\n  scorerReasoningEffort: high\n  apiFormat: anthropic\n  consensus: 3\n",
+    )
+    .unwrap();
+
+    let assertion = isolated_postil()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("REVIEW_MODEL", "environment/model")
+        .env("REVIEW_REASONING_EFFORT", "turbo")
+        .env("REVIEW_SCORER_MODEL", "environment/scorer")
+        .env("POSTIL_API_FORMAT", "anthropic")
+        .env("POSTIL_ENDPOINT_AUTH_HEADER", "x-provider-auth")
+        .env("POSTIL_ENDPOINT_AUTH_VALUE", endpoint_auth)
+        .arg("config")
+        .assert()
+        .success();
+    let stdout = String::from_utf8(assertion.get_output().stdout.clone()).unwrap();
+    let stderr = String::from_utf8(assertion.get_output().stderr.clone()).unwrap();
+
+    assert!(stdout.contains("model.name: hosted/model"));
+    assert!(stdout.contains("model.source: stored login"));
+    assert!(stdout.contains("model.reasoningEffort: low"));
+    assert!(stdout.contains("model.reasoningEffort.source: embedded default"));
+    assert!(stdout.contains("model.cascade: []"));
+    assert!(stdout.contains("model.apiFormat: openai-compatible"));
+    assert!(!stdout.contains("repository/"));
+    assert!(!stdout.contains("environment/"));
+    assert!(stderr.contains("ignoring repository model configuration"));
+    assert!(stderr.contains("ignoring local hosted-inference settings"));
+    assert!(stderr.contains("REVIEW_MODEL"));
+    assert!(stderr.contains("REVIEW_REASONING_EFFORT"));
+    assert!(stderr.contains("POSTIL_API_FORMAT"));
+    assert!(stderr.contains("POSTIL_ENDPOINT_AUTH_HEADER"));
+}
+
+#[tokio::test]
+async fn stored_login_custom_server_preserves_local_model_and_reasoning_policy() {
+    let server = MockServer::start().await;
+    let stored_token = fixture_credential("command-stored-login");
+    let endpoint_auth = fixture_credential("command-endpoint-auth");
+    let mut response = llm_content(json!([]));
+    response["model"] = json!("cloud/current-model");
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", format!("Bearer {stored_token}")))
+        .and(header("x-provider-auth", endpoint_auth.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let config_home = dir.path().join("config");
+    let credentials_dir = config_home.join("postil");
+    std::fs::create_dir_all(&credentials_dir).unwrap();
+    std::fs::write(
+        credentials_dir.join("credentials.json"),
+        serde_json::to_vec(&json!({
+            "version": 3,
+            "issuer": server.uri(),
+            "token": stored_token,
+            "expiresAt": "2999-01-01T00:00:00.000Z",
+            "apiBase": server.uri(),
+            "org": "example",
+            "model": "hosted/model"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".postil.yaml"),
+        "model:\n  name: repository/model\n  reasoningEffort: minimal\n",
+    )
+    .unwrap();
+    let diff = write_diff(dir.path());
+
+    let configured = isolated_postil()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("REVIEW_MODEL", "environment/model")
+        .env("REVIEW_REASONING_EFFORT", "medium")
+        .arg("config")
+        .assert()
+        .success();
+    let config_output = String::from_utf8(configured.get_output().stdout.clone()).unwrap();
+    assert!(config_output.contains("model.name: environment/model"));
+    assert!(config_output.contains("model.reasoningEffort: medium"));
+
+    let assertion = isolated_postil()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("POSTIL_ALLOW_PRIVATE_API_BASE", "1")
+        .env("POSTIL_ENDPOINT_AUTH_HEADER", "x-provider-auth")
+        .env("POSTIL_ENDPOINT_AUTH_VALUE", endpoint_auth)
+        .env("REVIEW_MODEL", "environment/model")
+        .env("REVIEW_REASONING_EFFORT", "medium")
+        .args([
+            "review",
+            "--model",
+            "command/model",
+            "--reasoning-effort",
+            "high",
+            "--scorer-reasoning-effort",
+            "medium",
+            "--diff-file",
+        ])
+        .arg(&diff)
+        .args(["--output", "json"])
+        .assert()
+        .success();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: Value = requests[0].body_json().unwrap();
+    assert_eq!(body["model"], "command/model");
+    assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    assert_eq!(body["max_tokens"], 8_000);
+    assert_eq!(body["temperature"], 0.1);
+    assert!(body.get("provider").is_none());
+    assert!(body.get("response_format").is_none());
+    assert!(requests[0].headers.get("x-provider-auth").is_some());
+    let envelope: Value = serde_json::from_slice(&assertion.get_output().stdout).unwrap();
+    assert_eq!(envelope["modelUsed"], "command/model");
+    assert_eq!(envelope["modelUsage"][0]["model"], "command/model");
+    let stderr = String::from_utf8(assertion.get_output().stderr.clone()).unwrap();
+    assert!(!stderr.contains("hosted service selects model and reasoning settings"));
 }
 
 #[tokio::test]

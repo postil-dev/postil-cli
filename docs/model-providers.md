@@ -1,6 +1,6 @@
 # Model providers
 
-Postil speaks either an OpenAI-compatible chat-completions interface or the native Anthropic Messages API. Provider requests do not follow redirects, credentials are never written to logs, and private-network endpoints require an explicit opt-in.
+With BYOK or a custom login endpoint, Postil speaks either an OpenAI-compatible chat-completions interface or the native Anthropic Messages API. Provider requests do not follow redirects, credentials are never written to logs, and private-network endpoints require an explicit opt-in. A stored login for the canonical Postil inference gateway delegates model, reasoning, and provider selection to the service; local overrides at that gateway require an explicit provider API key.
 
 ## Model admission
 

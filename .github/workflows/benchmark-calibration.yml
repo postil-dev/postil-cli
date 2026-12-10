@@ -137,10 +137,11 @@ jobs:
             echo "::error::OPENROUTER_API_KEY is not set."
             exit 1
           fi
-          status="$(curl --fail-with-body --silent --show-error \
+          status="$(printf 'Authorization: Bearer %s\n' "$COMPLETION_API_KEY" |
+            curl --fail-with-body --silent --show-error \
             --output /tmp/openrouter-key.json --write-out '%{http_code}' \
             --connect-timeout 10 --max-time 30 \
-            -H "Authorization: Bearer ${COMPLETION_API_KEY}" \
+            --header @- \
             https://openrouter.ai/api/v1/key)" || {
             echo "::error::OPENROUTER_API_KEY was rejected by OpenRouter (HTTP ${status:-none})."
             exit 1

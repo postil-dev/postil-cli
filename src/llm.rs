@@ -69,6 +69,93 @@ pub struct ScorerReview {
     pub usage_accounting_complete: bool,
 }
 
+const ADJUDICATION_METRICS_PREFIX: &str = "postil: adjudication-metrics ";
+const ADJUDICATION_METRICS_MAX_BYTES: usize = 2048;
+const ADJUDICATION_METRICS_ALPHABET: &[u8; 16] = b"!#$%&()*+,-./:;<";
+
+fn encode_adjudication_metrics(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 15])
+        .map(|nibble| char::from(ADJUDICATION_METRICS_ALPHABET[usize::from(nibble)]))
+        .collect()
+}
+
+fn encode_adjudication_nonce(nonce: &str) -> String {
+    nonce
+        .bytes()
+        .map(|byte| {
+            let nibble = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => return '?',
+            };
+            char::from(ADJUDICATION_METRICS_ALPHABET[usize::from(nibble)])
+        })
+        .collect()
+}
+
+fn adjudication_timing(
+    start: Instant,
+    deadline: Instant,
+    first: Instant,
+    end: Instant,
+) -> [u128; 4] {
+    [
+        end.saturating_duration_since(start).as_millis(),
+        deadline.saturating_duration_since(start).as_millis(),
+        first.saturating_duration_since(start).as_millis(),
+        deadline.saturating_duration_since(first).as_millis(),
+    ]
+}
+
+fn adjudication_metrics_nonce(value: Option<String>) -> Option<String> {
+    value.filter(|nonce| {
+        nonce.len() == 32
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn write_adjudication_metrics(
+    writer: &mut impl std::io::Write,
+    nonce: &str,
+    record: &serde_json::Value,
+) {
+    let Ok(payload) = serde_json::to_string(record) else {
+        return;
+    };
+    // Punctuation encoding keeps even short-written telemetry out of retry
+    // signatures. The closing challenge authenticates complete records.
+    let nonce = encode_adjudication_nonce(nonce);
+    let payload = encode_adjudication_metrics(payload.as_bytes());
+    let header = encode_adjudication_metrics(ADJUDICATION_METRICS_PREFIX.as_bytes());
+    let end = encode_adjudication_metrics(b"end");
+    let frame = format!("\u{1e}{header}{nonce} {payload} {nonce} {end}\n");
+    if frame.len() <= ADJUDICATION_METRICS_MAX_BYTES {
+        let _ = writer.write(frame.as_bytes());
+    }
+}
+
+fn emit_adjudication_metrics(record: serde_json::Value) {
+    if let Some(nonce) =
+        adjudication_metrics_nonce(std::env::var("POSTIL_BENCH_ADJUDICATION_NONCE").ok())
+    {
+        write_adjudication_metrics(&mut std::io::stderr().lock(), &nonce, &record);
+    }
+}
+
+pub(crate) fn adjudication_not_required() {
+    emit_adjudication_metrics(json!({
+        "version": 1, "phase": "adjudication", "outcome": "notRequired",
+        "callsStarted": 0, "correctionKind": null, "phaseElapsedMs": null,
+        "initialBudgetMs": null, "firstCallElapsedMs": null, "firstCallRemainingMs": null,
+        "promptTokens": null, "completionTokens": null, "costProviderDecimal": null,
+        "usageAccountingComplete": null, "incidents": [],
+    }));
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AdjudicationReview {
     pub(crate) application: crate::adjudication::AdjudicationApplication,
@@ -607,6 +694,7 @@ pub struct LlmClient {
     request_api_base: String,
     api_key: String,
     endpoint_auth: Option<EndpointAuth>,
+    stored_login_authority: bool,
     request_decorations: RequestDecorations,
     request_timeout: Duration,
     timeout_retry_timeout: Duration,
@@ -677,12 +765,29 @@ const TIMEOUT_RETRY_CAP_SECS: u64 = 90;
 const EMPTY_RESPONSE_RETRY_TIMEOUT_SECS: u64 = 30;
 pub(crate) const REVIEW_MAX_OUTPUT_TOKENS: u32 = 16_000;
 const EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS: u32 = REVIEW_MAX_OUTPUT_TOKENS;
+const GLM_REVIEW_MAX_OUTPUT_TOKENS: u32 = 32_000;
 const MAX_REVIEW_RETRY_PREVIOUS_BYTES: usize = 16_384;
 const MAX_REVIEW_RETRY_REASON_BYTES: usize = 16_384;
 
 /// Unqualified models receive a bounded review budget. A larger bound belongs
 /// in explicit admitted-model metadata after that model proves it needs one.
 pub(crate) const REVIEW_MAX_TOKENS: u32 = 8_000;
+
+pub(crate) fn review_max_output_tokens(model: &str) -> u32 {
+    if model.trim().eq_ignore_ascii_case("z-ai/glm-5.2") {
+        GLM_REVIEW_MAX_OUTPUT_TOKENS
+    } else {
+        REVIEW_MAX_OUTPUT_TOKENS
+    }
+}
+
+fn initial_review_output_tokens(model: &str, requested: u32) -> u32 {
+    if model.trim().eq_ignore_ascii_case("z-ai/glm-5.2") && matches!(requested, 4_000 | 8_000) {
+        LlmPhase::Review.exhausted_output_retry_max_tokens(model, requested)
+    } else {
+        requested
+    }
+}
 
 pub(crate) fn conservative_context_tokens(model: &str) -> usize {
     // Context authority is granted only to exact normalized model IDs.
@@ -1789,7 +1894,16 @@ impl LlmPhase {
         }
     }
 
-    fn exhausted_output_retry_max_tokens(self, initial_max_tokens: u32) -> u32 {
+    fn exhausted_output_retry_max_tokens(self, model: &str, initial_max_tokens: u32) -> u32 {
+        // GLM exhausted both the 8k synthesis and 16k source retries with
+        // reasoning alone. Keep one retry and increase only those confirmed
+        // review budgets; other models and phases retain their existing limits.
+        if matches!(self, Self::Review)
+            && model.trim().eq_ignore_ascii_case("z-ai/glm-5.2")
+            && matches!(initial_max_tokens, 4_000 | 8_000)
+        {
+            return initial_max_tokens.saturating_mul(4);
+        }
         if matches!(
             self,
             Self::Resolution
@@ -2034,7 +2148,7 @@ impl LlmClient {
             self.ensure_review_request_fits_context(model, &initial_body, initial_max_tokens)?;
         }
 
-        let expanded_tokens = phase.exhausted_output_retry_max_tokens(initial_max_tokens);
+        let expanded_tokens = phase.exhausted_output_retry_max_tokens(model, initial_max_tokens);
         if expanded_tokens == initial_max_tokens {
             return Ok(PlannedRequestPath {
                 attempts: vec![(initial_bytes, initial_max_tokens as usize); max_attempts],
@@ -2083,7 +2197,8 @@ impl LlmClient {
             let bounded_previous = truncate_utf8_bytes(previous, previous_limit);
             let bounded_reason = truncate_utf8_bytes(reason, reason_limit);
             let retry_user = render(bounded_previous, bounded_reason);
-            let retry_max_tokens = LlmPhase::Review.exhausted_output_retry_max_tokens(max_tokens);
+            let retry_max_tokens =
+                LlmPhase::Review.exhausted_output_retry_max_tokens(model, max_tokens);
             let body = self.request_body(
                 model,
                 system,
@@ -2180,6 +2295,7 @@ impl LlmClient {
         user: &str,
         max_tokens: u32,
     ) -> Result<Vec<PlannedRequestPath>> {
+        let max_tokens = initial_review_output_tokens(model, max_tokens);
         let initial =
             self.planned_request_path(model, system, user, max_tokens, 0.1, LlmPhase::Review)?;
         let hostile_previous = "\0".repeat(MAX_REVIEW_RETRY_PREVIOUS_BYTES);
@@ -2827,7 +2943,11 @@ impl LlmClient {
         review_deadline: Option<Instant>,
         total_deadline: Option<Instant>,
     ) -> Result<Self> {
-        let endpoint_auth = endpoint_auth_from_env(cfg.api_format)?;
+        let endpoint_auth = if cfg.uses_stored_login() {
+            None
+        } else {
+            endpoint_auth_from_env(cfg.api_format)?
+        };
         let request_decorations = RequestDecorations::from_config(cfg)?;
         let request_api_base = qualification_request_api_base(&cfg.api_base)?;
         Ok(LlmClient {
@@ -2838,6 +2958,7 @@ impl LlmClient {
             request_api_base,
             api_key,
             endpoint_auth,
+            stored_login_authority: cfg.uses_stored_login(),
             request_decorations,
             request_timeout,
             timeout_retry_timeout: request_timeout.min(Duration::from_secs(TIMEOUT_RETRY_CAP_SECS)),
@@ -2850,6 +2971,14 @@ impl LlmClient {
             admission: Arc::new(Mutex::new(ProviderAdmission::default())),
             call_ordinal: Arc::new(AtomicU32::new(0)),
         })
+    }
+
+    fn completed_call_model<'a>(&self, requested: &'a str, calls: &'a [ModelUsage]) -> &'a str {
+        if self.stored_login_authority {
+            calls.last().map_or(requested, |call| call.model.as_str())
+        } else {
+            requested
+        }
     }
 
     fn model_usage_event(
@@ -3310,60 +3439,71 @@ impl LlmClient {
         F: Fn(Vec<AdjudicationResult>) -> Result<crate::adjudication::AdjudicationApplication>,
     {
         let mut client = self.clone();
-        let deadline = Instant::now() + timeout;
+        let phase_started = Instant::now();
+        let deadline = phase_started + timeout;
         client.scorer_deadline = Some(
             self.total_deadline
                 .map_or(deadline, |total| deadline.min(total)),
         );
-        let mut usage = Usage::default();
-        let mut model_usage = Vec::new();
-        let mut model_incidents: Vec<ModelIncident> = Vec::new();
-        let mut usage_accounting_complete = true;
-        let mut call_phase = LlmCallPhase::Initial;
-        let mut request_user = user.to_owned();
-        let mut last_validation_error = None;
-        let failure = |cause: anyhow::Error,
-                       usage,
-                       events: Vec<ModelUsage>,
-                       incidents,
-                       complete,
-                       validation_error: Option<&anyhow::Error>| {
-            let cause = match validation_error {
-                Some(validation) => {
-                    match validation.downcast_ref::<crate::adjudication::AdjudicationViolation>() {
-                        Some(violation) => cause.context(*violation),
-                        None => cause.context(validation.to_string()),
+        let mut first_settled = None;
+        let mut calls_started = 0;
+        let mut correction_kind = None;
+        let result = async {
+            let mut usage = Usage::default();
+            let mut model_usage = Vec::new();
+            let mut model_incidents: Vec<ModelIncident> = Vec::new();
+            let mut usage_accounting_complete = true;
+            let mut call_phase = LlmCallPhase::Initial;
+            let mut request_user = user.to_owned();
+            let mut last_validation_error = None;
+            let failure = |cause: anyhow::Error,
+                           usage,
+                           events: Vec<ModelUsage>,
+                           incidents,
+                           complete,
+                           validation_error: Option<&anyhow::Error>| {
+                let cause = match validation_error {
+                    Some(validation) => {
+                        match validation
+                            .downcast_ref::<crate::adjudication::AdjudicationViolation>()
+                        {
+                            Some(violation) => cause.context(*violation),
+                            None => cause.context(validation.to_string()),
+                        }
                     }
-                }
-                None => cause,
+                    None => cause,
+                };
+                let mut error = ModelError::new(cause, usage, complete);
+                error.model_usage = events;
+                error.model_incidents = incidents;
+                error
             };
-            let mut error = ModelError::new(cause, usage, complete);
-            error.model_usage = events;
-            error.model_incidents = incidents;
-            error
-        };
-        // Syntax and semantic correction share this one operation's budget.
-        for call in 0..MAX_LOGICAL_CALLS_PER_ADJUDICATION {
-            Self::adjudication_trace_for_call(
-                adjudication_record("callStarted", "chatTerminal", "started"),
-                call_phase,
-            );
-            let previous_events = model_usage.len();
-            let content = client
-                .chat_with_temperature(
-                    model,
-                    system,
-                    &request_user,
-                    &mut usage,
-                    &mut model_usage,
-                    &mut usage_accounting_complete,
-                    MAX_ADJUDICATION_OUTPUT_TOKENS,
-                    0.0,
-                    LlmPhase::Adjudication,
+            // Syntax and semantic correction share this one operation's budget.
+            for call in 0..MAX_LOGICAL_CALLS_PER_ADJUDICATION {
+                Self::adjudication_trace_for_call(
+                    adjudication_record("callStarted", "chatTerminal", "started"),
                     call_phase,
-                )
-                .await
-                .map_err(|cause| {
+                );
+                let previous_events = model_usage.len();
+                calls_started += 1;
+                let content = client
+                    .chat_with_temperature(
+                        model,
+                        system,
+                        &request_user,
+                        &mut usage,
+                        &mut model_usage,
+                        &mut usage_accounting_complete,
+                        MAX_ADJUDICATION_OUTPUT_TOKENS,
+                        0.0,
+                        LlmPhase::Adjudication,
+                        call_phase,
+                    )
+                    .await;
+                if call == 0 {
+                    first_settled = Some(Instant::now());
+                }
+                let content = content.map_err(|cause| {
                     Self::adjudication_trace_for_call(
                         adjudication_chat_record(&cause, "callFailed", "chatTerminal", None),
                         call_phase,
@@ -3386,111 +3526,149 @@ impl LlmClient {
                     }
                     error
                 })?;
-            let (application, correction_phase) =
-                match parse_adjudication_results(&content, expected_len, Some(call_phase)) {
-                    Ok(results) => {
-                        let application = validate(results);
-                        let recoverable = application.as_ref().err().is_some_and(|error| {
-                            error
-                                .downcast_ref::<crate::adjudication::AdjudicationViolation>()
-                                .is_some()
-                        });
-                        (
+                let (application, correction_phase) =
+                    match parse_adjudication_results(&content, expected_len, Some(call_phase)) {
+                        Ok(results) => {
+                            let application = validate(results);
+                            let recoverable = application.as_ref().err().is_some_and(|error| {
+                                error
+                                    .downcast_ref::<crate::adjudication::AdjudicationViolation>()
+                                    .is_some()
+                            });
+                            (
+                                application,
+                                recoverable.then_some(LlmCallPhase::SemanticRetry),
+                            )
+                        }
+                        Err(_) => (
+                            Err(anyhow!("finding adjudication syntax is invalid")),
+                            Some(LlmCallPhase::SchemaRepair),
+                        ),
+                    };
+                match application {
+                    Ok(application) => {
+                        client
+                            .remaining_budget(LlmPhase::Adjudication)
+                            .map_err(|cause| {
+                                let mut error = failure(
+                                    cause,
+                                    usage,
+                                    model_usage.clone(),
+                                    model_incidents.clone(),
+                                    usage_accounting_complete,
+                                    last_validation_error.as_ref(),
+                                );
+                                error
+                                    .model_incidents
+                                    .push(error.incident(ModelIncidentPhase::Scorer));
+                                error
+                            })?;
+                        for incident in &mut model_incidents {
+                            incident.recovered = true;
+                            incident.recovery = Some(ModelIncidentRecovery::Repair);
+                        }
+                        return Ok(AdjudicationReview {
                             application,
-                            recoverable.then_some(LlmCallPhase::SemanticRetry),
-                        )
+                            usage,
+                            model_usage,
+                            model_incidents,
+                            usage_accounting_complete,
+                        });
                     }
-                    Err(_) => (
-                        Err(anyhow!("finding adjudication syntax is invalid")),
-                        Some(LlmCallPhase::SchemaRepair),
-                    ),
+                    Err(cause) => {
+                        eprintln!("postil: finding adjudication validation failed: {cause:#}");
+                        last_validation_error = Some(cause);
+                        model_incidents.push(ModelIncident {
+                            phase: ModelIncidentPhase::Scorer,
+                            category: ModelIncidentCategory::InvalidOutput,
+                            recovered: false,
+                            recovery: None,
+                        });
+                    }
+                }
+                let Some(next_phase) =
+                    correction_phase.filter(|_| call + 1 < MAX_LOGICAL_CALLS_PER_ADJUDICATION)
+                else {
+                    break;
                 };
-            match application {
-                Ok(application) => {
-                    client
-                        .remaining_budget(LlmPhase::Adjudication)
-                        .map_err(|cause| {
-                            let mut error = failure(
-                                cause,
-                                usage,
-                                model_usage.clone(),
-                                model_incidents.clone(),
-                                usage_accounting_complete,
-                                last_validation_error.as_ref(),
-                            );
+                correction_kind = Some(match next_phase {
+                    LlmCallPhase::SchemaRepair => "schemaRepair",
+                    LlmCallPhase::SemanticRetry => "semanticRetry",
+                    LlmCallPhase::Initial => "initial",
+                });
+                let corrected = client
+                    .remaining_budget(LlmPhase::Adjudication)
+                    .and_then(|remaining| {
+                        ensure!(
+                            remaining.is_none_or(|remaining| remaining >= RETRY_ATTEMPT_RESERVE),
+                            "finding adjudication has no viable correction slot before its deadline"
+                        );
+                        adjudication_correction_user(user)
+                    })
+                    .map_err(|cause| {
+                        let mut error = failure(
+                            cause,
+                            usage,
+                            model_usage.clone(),
+                            model_incidents.clone(),
+                            usage_accounting_complete,
+                            last_validation_error.as_ref(),
+                        );
+                        if error.is_deadline_exceeded() {
                             error
                                 .model_incidents
                                 .push(error.incident(ModelIncidentPhase::Scorer));
-                            error
-                        })?;
-                    for incident in &mut model_incidents {
-                        incident.recovered = true;
-                        incident.recovery = Some(ModelIncidentRecovery::Repair);
-                    }
-                    return Ok(AdjudicationReview {
-                        application,
-                        usage,
-                        model_usage,
-                        model_incidents,
-                        usage_accounting_complete,
-                    });
-                }
-                Err(cause) => {
-                    eprintln!("postil: finding adjudication validation failed: {cause:#}");
-                    last_validation_error = Some(cause);
-                    model_incidents.push(ModelIncident {
-                        phase: ModelIncidentPhase::Scorer,
-                        category: ModelIncidentCategory::InvalidOutput,
-                        recovered: false,
-                        recovery: None,
-                    });
-                }
-            }
-            let Some(next_phase) =
-                correction_phase.filter(|_| call + 1 < MAX_LOGICAL_CALLS_PER_ADJUDICATION)
-            else {
-                break;
-            };
-            let corrected = client
-                .remaining_budget(LlmPhase::Adjudication)
-                .and_then(|remaining| {
-                    ensure!(
-                        remaining.is_none_or(|remaining| remaining >= RETRY_ATTEMPT_RESERVE),
-                        "finding adjudication has no viable correction slot before its deadline"
-                    );
-                    adjudication_correction_user(user)
-                })
-                .map_err(|cause| {
-                    let mut error = failure(
-                        cause,
-                        usage,
-                        model_usage.clone(),
-                        model_incidents.clone(),
-                        usage_accounting_complete,
-                        last_validation_error.as_ref(),
-                    );
-                    if error.is_deadline_exceeded() {
+                        }
                         error
-                            .model_incidents
-                            .push(error.incident(ModelIncidentPhase::Scorer));
-                    }
-                    error
-                })?;
-            request_user = corrected;
-            call_phase = next_phase;
-            // Actual residual exposure is reserved atomically by the same
-            // provider path as the initial call, immediately before contact.
+                    })?;
+                request_user = corrected;
+                call_phase = next_phase;
+                // Actual residual exposure is reserved atomically by the same
+                // provider path as the initial call, immediately before contact.
+            }
+            Err(failure(
+                last_validation_error.unwrap_or_else(|| {
+                    anyhow!("finding adjudication output did not satisfy its admitted contract")
+                }),
+                usage,
+                model_usage,
+                model_incidents,
+                usage_accounting_complete,
+                None,
+            ))
         }
-        Err(failure(
-            last_validation_error.unwrap_or_else(|| {
-                anyhow!("finding adjudication output did not satisfy its admitted contract")
-            }),
-            usage,
-            model_usage,
-            model_incidents,
-            usage_accounting_complete,
-            None,
-        ))
+        .await;
+        let settled = Instant::now();
+        let (usage, incidents, complete) = match &result {
+            Ok(review) => (
+                review.usage,
+                &review.model_incidents,
+                review.usage_accounting_complete,
+            ),
+            Err(error) => (
+                error.usage(),
+                &error.model_incidents,
+                error.usage_accounting_complete,
+            ),
+        };
+        if let Some(first) = first_settled {
+            let effective_deadline = client.scorer_deadline.unwrap_or(deadline);
+            let [elapsed, budget, first_elapsed, remaining] =
+                adjudication_timing(phase_started, effective_deadline, first, settled);
+            emit_adjudication_metrics(json!({
+                "version": 1, "phase": "adjudication",
+                "outcome": if result.is_ok() { "validated" } else { "failed" },
+                "callsStarted": calls_started, "correctionKind": correction_kind,
+                "phaseElapsedMs": elapsed,
+                "initialBudgetMs": budget,
+                "firstCallElapsedMs": first_elapsed,
+                "firstCallRemainingMs": remaining,
+                "promptTokens": usage.prompt_tokens, "completionTokens": usage.completion_tokens,
+                "costProviderDecimal": usage.provider_cost.map(|cost| cost.to_string()),
+                "usageAccountingComplete": complete, "incidents": incidents,
+            }));
+        }
+        result
     }
 
     pub async fn resolve_uncertainty(
@@ -3797,6 +3975,7 @@ impl LlmClient {
              dyn Fn(&ModelReview) -> std::result::Result<(), ReviewValidationFailure> + Send + Sync
          ),
     ) -> std::result::Result<ModelReview, ModelError> {
+        let max_tokens = initial_review_output_tokens(model, max_tokens);
         let mut usage = Usage::default();
         let mut call_usage = Vec::new();
         let mut usage_accounting_complete = true;
@@ -3902,7 +4081,7 @@ impl LlmClient {
                 parsed
             }
         };
-        let mut review = into_review(raw, model, usage);
+        let mut review = into_review(raw, self.completed_call_model(model, &call_usage), usage);
         review.model_usage = call_usage.clone();
         review.model_incidents.append(&mut model_incidents);
         review.usage_accounting_complete = usage_accounting_complete;
@@ -3964,7 +4143,11 @@ impl LlmClient {
                     review.model_usage = call_usage.clone();
                     review.usage_accounting_complete = usage_accounting_complete;
                     if let Ok(retried_raw) = parse_review(&retried) {
-                        let mut candidate = into_review(retried_raw, model, retry_usage);
+                        let mut candidate = into_review(
+                            retried_raw,
+                            self.completed_call_model(model, &call_usage),
+                            retry_usage,
+                        );
                         candidate.model_usage = call_usage.clone();
                         candidate.usage_accounting_complete = usage_accounting_complete;
                         let still_contradictory =
@@ -4070,7 +4253,11 @@ impl LlmClient {
             match retry {
                 Ok(content) => match parse_review(&content) {
                     Ok(raw) => {
-                        let mut candidate = into_review(raw, model, retry_usage);
+                        let mut candidate = into_review(
+                            raw,
+                            self.completed_call_model(model, &call_usage),
+                            retry_usage,
+                        );
                         candidate.model_usage = call_usage.clone();
                         candidate.model_incidents = review.model_incidents.clone();
                         candidate.usage_accounting_complete = retry_accounting_complete;
@@ -4230,7 +4417,7 @@ impl LlmClient {
             },
             revised_body: resolution.revised_body,
             evidence: resolution.evidence,
-            model_used: model.to_string(),
+            model_used: self.completed_call_model(model, &call_usage).to_string(),
             usage,
             model_usage: call_usage,
             model_incidents,
@@ -4280,7 +4467,7 @@ impl LlmClient {
         })?;
         Ok(FindingCompressionReview {
             body: compression.body,
-            model_used: model.to_string(),
+            model_used: self.completed_call_model(model, &call_usage).to_string(),
             usage,
             model_usage: call_usage,
             model_incidents: Vec::new(),
@@ -4389,7 +4576,7 @@ impl LlmClient {
         };
         Ok(ScorerReview {
             scores,
-            model_used: model.to_string(),
+            model_used: self.completed_call_model(model, &call_usage).to_string(),
             usage,
             model_usage: call_usage,
             model_incidents,
@@ -4565,7 +4752,7 @@ impl LlmClient {
             expected_provider,
         );
         if matches!(phase, LlmPhase::Review | LlmPhase::Adjudication) {
-            let retry_max_tokens = phase.exhausted_output_retry_max_tokens(max_tokens);
+            let retry_max_tokens = phase.exhausted_output_retry_max_tokens(model, max_tokens);
             let retry_body = self.request_body_with_provider(
                 model,
                 system,
@@ -4662,8 +4849,14 @@ impl LlmClient {
                     summary.failure_source = response.failure_source;
                     summary.failure_reason = response.failure_reason;
                     let elapsed = elapsed_text(attempt_started_at.elapsed());
+                    // The authenticated gateway owns the model choice. Read its
+                    // actual identifier separately from the redacted log summary.
+                    let hosted_response_model = self
+                        .stored_login_authority
+                        .then(|| actual_response_identity(&response.text).0)
+                        .flatten();
                     call_usage.push(self.model_usage_event(
-                        model,
+                        hosted_response_model.as_deref().unwrap_or(model),
                         phase,
                         call_phase,
                         attempt,
@@ -4839,8 +5032,8 @@ impl LlmClient {
                                 if summary.usage.is_none() {
                                     *usage_accounting_complete = false;
                                 }
-                                let expanded_max_tokens =
-                                    phase.exhausted_output_retry_max_tokens(request_max_tokens);
+                                let expanded_max_tokens = phase
+                                    .exhausted_output_retry_max_tokens(model, request_max_tokens);
                                 let exhausted_output_budget = summary.finish_reason.as_deref()
                                     == Some("length")
                                     && expanded_max_tokens > request_max_tokens;
@@ -8467,6 +8660,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_login_schema_repair_reports_each_returned_model() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_string_contains("You repair malformed JSON"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "cloud/repair-model",
+                "choices": [{"finish_reason": "stop", "message": {"content": "{\"summary\":\"\",\"findings\":[]}"}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 3}
+            })))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "cloud/initial-model",
+                "choices": [{"finish_reason": "stop", "message": {"content": "malformed"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2}
+            })))
+            .with_priority(2)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = Config {
+            api_base: server.uri(),
+            model: "stored/stale-model".into(),
+            stored_login_authority: true,
+            scorer_enabled: false,
+            ..Config::default()
+        };
+        let client = LlmClient::build(
+            &config,
+            "test-key".into(),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        *client.http.lock().unwrap() = Some(reqwest::Client::new());
+        let result = client
+            .review_validated_with_safe_output_limit(
+                &config,
+                "system",
+                "user",
+                4_000,
+                ReviewRequestRoute::Source,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.model_used, "cloud/repair-model");
+        assert_eq!(result.model_usage.len(), 2);
+        assert_eq!(result.model_usage[0].model, "cloud/initial-model");
+        assert_eq!(result.model_usage[1].model, "cloud/repair-model");
+        assert_eq!(result.usage.prompt_tokens, 30);
+        assert_eq!(result.usage.completion_tokens, 5);
+    }
+
+    #[tokio::test]
     async fn synthesis_schema_repair_keeps_explicit_route_metadata() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -8798,11 +9052,12 @@ mod tests {
     #[test]
     fn exhausted_output_retry_ceiling_is_phase_aware() {
         assert_eq!(
-            LlmPhase::Review.exhausted_output_retry_max_tokens(REVIEW_MAX_TOKENS),
+            LlmPhase::Review.exhausted_output_retry_max_tokens("provider/model", REVIEW_MAX_TOKENS),
             EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS
         );
         assert_eq!(
-            LlmPhase::Planner.exhausted_output_retry_max_tokens(PLANNER_MAX_TOKENS),
+            LlmPhase::Planner
+                .exhausted_output_retry_max_tokens("provider/model", PLANNER_MAX_TOKENS),
             PLANNER_MAX_TOKENS * 2
         );
         let scorer_tokens = scorer_max_tokens(SCORER_MAX_FINDINGS).unwrap();
@@ -8810,18 +9065,287 @@ mod tests {
             LlmPhase::Scorer {
                 expected_len: SCORER_MAX_FINDINGS,
             }
-            .exhausted_output_retry_max_tokens(scorer_tokens),
+            .exhausted_output_retry_max_tokens("provider/model", scorer_tokens),
             scorer_tokens
         );
         assert_eq!(
-            LlmPhase::Attribution.exhausted_output_retry_max_tokens(1_000),
+            LlmPhase::Attribution.exhausted_output_retry_max_tokens("provider/model", 1_000),
             1_000
         );
         assert_eq!(
-            LlmPhase::Review
-                .exhausted_output_retry_max_tokens(EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS + 1),
+            LlmPhase::Review.exhausted_output_retry_max_tokens(
+                "provider/model",
+                EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS + 1
+            ),
             EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS + 1
         );
+    }
+
+    #[test]
+    fn glm_output_retry_admission_reserves_each_confirmed_route() {
+        let client = LlmClient::build(
+            &Config::default(),
+            "test-key".into(),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        for (initial, expanded) in [(4_000, 16_000), (8_000, 32_000)] {
+            let path = client
+                .planned_request_path(
+                    "z-ai/glm-5.2",
+                    "system",
+                    "user",
+                    initial,
+                    0.1,
+                    LlmPhase::Review,
+                )
+                .unwrap();
+            assert_eq!(path.attempts[0].1, initial as usize);
+            assert!(
+                path.attempts[1..]
+                    .iter()
+                    .all(|attempt| attempt.1 == expanded)
+            );
+            assert_eq!(
+                LlmPhase::Review.exhausted_output_retry_max_tokens("z-ai/glm-5.2", initial),
+                expanded as u32
+            );
+        }
+        assert_eq!(review_max_output_tokens("z-ai/glm-5.2"), 32_000);
+        assert_eq!(review_max_output_tokens("provider/model"), 16_000);
+        for model in ["provider/model", "z-ai/glm-5.2-other"] {
+            assert_eq!(
+                LlmPhase::Review.exhausted_output_retry_max_tokens(model, 8_000),
+                16_000
+            );
+        }
+        assert_eq!(
+            LlmPhase::Review.exhausted_output_retry_max_tokens("z-ai/glm-5.2", 6_000),
+            12_000
+        );
+        assert_eq!(
+            LlmPhase::Planner.exhausted_output_retry_max_tokens("z-ai/glm-5.2", 8_000),
+            16_000
+        );
+        assert_eq!(
+            LlmPhase::Scorer { expected_len: 1 }
+                .exhausted_output_retry_max_tokens("z-ai/glm-5.2", 8_000),
+            8_000
+        );
+        let user = "x".repeat(100_000);
+        assert!(
+            client
+                .planned_request_path(
+                    "z-ai/glm-5.2",
+                    "system",
+                    &user,
+                    8_000,
+                    0.1,
+                    LlmPhase::Review
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .planned_request_path(
+                    "openai/gpt-6-luna",
+                    "system",
+                    &user,
+                    8_000,
+                    0.1,
+                    LlmPhase::Review
+                )
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn glm_output_retry_preserves_usage_and_stops_after_one_expansion() {
+        for (initial, expanded, route) in [
+            (4_000, 16_000, ReviewRequestRoute::Synthesis),
+            (8_000, 32_000, ReviewRequestRoute::Source),
+        ] {
+            for first_usage in [true, false] {
+                for retry_exhausted in [true, false] {
+                    let server = MockServer::start().await;
+                    let mut first = json!({"model":"z-ai/glm-5.2","provider":"Fireworks","choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"budget exhausted"}}]});
+                    if first_usage {
+                        first["usage"] = json!({"prompt_tokens":10,"completion_tokens":initial,"cost":0.000003,"completion_tokens_details":{"reasoning_tokens":initial}});
+                    }
+                    Mock::given(method("POST"))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+                        .up_to_n_times(1)
+                        .with_priority(1)
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                    let second = if retry_exhausted {
+                        json!({"finish_reason":"length","message":{"content":null,"reasoning":"budget exhausted"}})
+                    } else {
+                        json!({"finish_reason":"stop","message":{"content":"{\"findings\":[],\"gate\":{\"blocking\":false,\"reason\":\"clean\"}}"}})
+                    };
+                    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"model":"z-ai/glm-5.2","provider":"Fireworks","choices":[second],"usage":{"prompt_tokens":12,"completion_tokens":50,"cost":0.000004}}))).with_priority(2).expect(1).mount(&server).await;
+                    let client = pinned_route_client(&server);
+                    let mut usage = Usage::default();
+                    let mut calls = Vec::new();
+                    let mut complete = true;
+                    let result = client
+                        .chat_inner(
+                            "z-ai/glm-5.2",
+                            None,
+                            "system",
+                            "user",
+                            &mut usage,
+                            &mut calls,
+                            &mut complete,
+                            initial,
+                            0.1,
+                            LlmPhase::Review,
+                            LlmCallPhase::Initial,
+                            Some(route),
+                        )
+                        .await;
+                    assert_eq!(result.is_err(), retry_exhausted);
+                    if let Ok(success) = result {
+                        let review: serde_json::Value =
+                            serde_json::from_str(&success.content).unwrap();
+                        assert_eq!(review["gate"]["blocking"], false);
+                    }
+                    let requests = server.received_requests().await.unwrap();
+                    assert_eq!(requests.len(), 2);
+                    assert_eq!(
+                        requests
+                            .iter()
+                            .map(
+                                |r| r.body_json::<serde_json::Value>().unwrap()["max_tokens"]
+                                    .as_u64()
+                                    .unwrap()
+                            )
+                            .collect::<Vec<_>>(),
+                        vec![initial as u64, expanded]
+                    );
+                    assert_eq!(calls.len(), 2);
+                    assert_eq!(complete, first_usage);
+                    assert_eq!(usage.prompt_tokens, if first_usage { 22 } else { 12 });
+                    assert_eq!(
+                        usage.completion_tokens,
+                        if first_usage { initial as u64 + 50 } else { 50 }
+                    );
+                    assert_eq!(usage.cost_micros, Some(if first_usage { 7 } else { 4 }));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn glm_initial_capacity_avoids_a_retry_that_exceeds_the_review_slot() {
+        // A tenth-scale mock of the observed 34s first response and 60s slot.
+        // Restarting a 27s generation after an exhausted 8k response cannot fit.
+        let slot = Duration::from_secs(6);
+        let first_delay = Duration::from_millis(3_400);
+        let restarted_delay = Duration::from_millis(2_700);
+        let single_delay = Duration::from_millis(5_400);
+        assert!(first_delay + restarted_delay > slot);
+        assert!(single_delay < slot);
+
+        let old_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"max_tokens\":8000"))
+            .respond_with(ResponseTemplate::new(200).set_delay(first_delay).set_body_json(json!({
+                "model":"z-ai/glm-5.2", "provider":"Fireworks",
+                "choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"budget exhausted"}}],
+                "usage":{"prompt_tokens":10,"completion_tokens":8000,"cost":0.000003}
+            })))
+            .expect(1)
+            .mount(&old_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"max_tokens\":32000"))
+            .respond_with(ResponseTemplate::new(200).set_delay(restarted_delay).set_body_json(json!({
+                "model":"z-ai/glm-5.2", "provider":"Fireworks",
+                "choices":[{"finish_reason":"stop","message":{"content":"{\"summary\":\"\",\"findings\":[]}"}}],
+                "usage":{"prompt_tokens":12,"completion_tokens":50,"cost":0.000004}
+            })))
+            .expect(1)
+            .mount(&old_server)
+            .await;
+        let mut old_client = pinned_route_client(&old_server);
+        old_client.request_timeout = slot;
+        old_client.review_model_timeout = Some(slot);
+        let old_operation = old_client.for_review_model_operation();
+        let mut old_usage = Usage::default();
+        let mut old_calls = Vec::new();
+        let mut old_accounting_complete = true;
+        let old_result = old_operation
+            .chat_inner(
+                "z-ai/glm-5.2",
+                None,
+                "system",
+                "user",
+                &mut old_usage,
+                &mut old_calls,
+                &mut old_accounting_complete,
+                8_000,
+                0.1,
+                LlmPhase::Review,
+                LlmCallPhase::Initial,
+                Some(ReviewRequestRoute::Source),
+            )
+            .await;
+        assert!(old_result.is_err());
+        assert_eq!(old_server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(old_usage.cost_micros, Some(3));
+
+        let new_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"max_tokens\":32000"))
+            .respond_with(ResponseTemplate::new(200).set_delay(single_delay).set_body_json(json!({
+                "model":"z-ai/glm-5.2", "provider":"Fireworks",
+                "choices":[{"finish_reason":"stop","message":{"content":"{\"summary\":\"\",\"findings\":[]}"}}],
+                "usage":{"prompt_tokens":12,"completion_tokens":50,"cost":0.000004}
+            })))
+            .expect(1)
+            .mount(&new_server)
+            .await;
+        let config = Config {
+            model: "z-ai/glm-5.2".into(),
+            scorer_enabled: false,
+            ..Config::default()
+        };
+        let mut client = pinned_route_client(&new_server);
+        client.request_timeout = slot;
+        client.review_model_timeout = Some(slot);
+        let review = client
+            .review_validated_with_safe_output_limit(
+                &config,
+                "system",
+                "user",
+                8_000,
+                ReviewRequestRoute::Source,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert!(review.findings.is_empty());
+        assert_eq!(new_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(review.usage.cost_micros, Some(4));
+        assert!(review.usage_accounting_complete);
+        for (requested, expected) in [(4_000, 16_000), (8_000, 32_000)] {
+            let path = client
+                .planned_review_request_paths("z-ai/glm-5.2", "system", "user", requested)
+                .unwrap();
+            assert!(
+                path.iter()
+                    .all(|call| call.attempts.iter().all(|attempt| attempt.1 == expected))
+            );
+            assert_eq!(
+                initial_review_output_tokens("provider/model", requested),
+                requested
+            );
+        }
+        assert_eq!(initial_review_output_tokens("z-ai/glm-5.2", 6_000), 6_000);
     }
 
     #[test]
@@ -10119,6 +10643,102 @@ mod tests {
         client
     }
 
+    #[test]
+    fn adjudication_metrics_timing_preserves_effective_deadline_and_rounding() {
+        let start = Instant::now();
+        for deadline_ns in [0, 1, 999_999, 1_000_000, 1_000_001, 59_999_999_999] {
+            for first_ns in [0, 1, 999_999, 1_000_000, 1_999_999, 60_000_000_000] {
+                let first = start + Duration::from_nanos(first_ns);
+                let deadline = start + Duration::from_nanos(deadline_ns);
+                let [elapsed, budget, first_elapsed, remaining] = adjudication_timing(
+                    start,
+                    deadline,
+                    first,
+                    first + Duration::from_nanos(999_999),
+                );
+                assert!(elapsed >= first_elapsed);
+                assert!(remaining <= budget);
+                assert!(budget.saturating_sub(first_elapsed).abs_diff(remaining) <= 1);
+                assert_eq!(budget, u128::from(deadline_ns / 1_000_000));
+            }
+        }
+        let [_, budget, _, remaining] =
+            adjudication_timing(start, start - Duration::from_nanos(1), start, start);
+        assert_eq!((budget, remaining), (0, 0));
+    }
+
+    #[test]
+    fn adjudication_metrics_writer_is_bounded_and_nonpanicking() {
+        struct ShortWriter {
+            limit: usize,
+            bytes: Vec<u8>,
+            broken: bool,
+        }
+        impl std::io::Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.broken {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let count = self.limit.min(bytes.len());
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("capture must not flush")
+            }
+        }
+        let nonce = format!("{:032x}", 17);
+        assert!(adjudication_metrics_nonce(None).is_none());
+        for invalid in [
+            String::new(),
+            "x".repeat(32),
+            "A".repeat(32),
+            "0".repeat(31),
+            "0".repeat(33),
+        ] {
+            assert!(adjudication_metrics_nonce(Some(invalid)).is_none());
+        }
+        assert_eq!(
+            adjudication_metrics_nonce(Some(nonce.clone())),
+            Some(nonce.clone())
+        );
+        let record = json!({"version": 1, "phase": "adjudication", "outcome": "failed",
+            "callsStarted": 2, "correctionKind": "semanticRetry", "phaseElapsedMs": 503,
+            "initialBudgetMs": 60000, "firstCallElapsedMs": 500, "firstCallRemainingMs": 59500,
+            "promptTokens": 9007199254740991u64, "completionTokens": 9007199254740991u64,
+            "costProviderDecimal": "340282366920938463463.374607431768211455",
+            "usageAccountingComplete": false, "incidents": [
+                {"phase": "scorer", "category": "invalidOutput", "recovered": false},
+                {"phase": "scorer", "category": "deadline", "recovered": false}]});
+        let mut full = Vec::new();
+        write_adjudication_metrics(&mut full, &nonce, &record);
+        assert!(full.len() < ADJUDICATION_METRICS_MAX_BYTES);
+        assert!(String::from_utf8_lossy(&full).ends_with(&format!(
+            " {} {}\n",
+            encode_adjudication_nonce(&nonce),
+            encode_adjudication_metrics(b"end")
+        )));
+        for limit in 0..=full.len() {
+            let mut writer = ShortWriter {
+                limit,
+                bytes: Vec::new(),
+                broken: false,
+            };
+            write_adjudication_metrics(&mut writer, &nonce, &record);
+            assert_eq!(writer.bytes, full[..limit]);
+        }
+        let mut broken = ShortWriter {
+            limit: usize::MAX,
+            bytes: Vec::new(),
+            broken: true,
+        };
+        write_adjudication_metrics(&mut broken, &nonce, &record);
+        assert!(broken.bytes.is_empty());
+        let mut oversized = Vec::new();
+        write_adjudication_metrics(&mut oversized, &nonce, &json!({"extra": "x".repeat(2048)}));
+        assert!(oversized.is_empty());
+    }
+
     #[tokio::test]
     async fn adjudication_admission_reserves_both_transport_paths() {
         let mut fixture = AdjudicationFixture::new(false, 1);
@@ -10840,11 +11460,14 @@ mod tests {
 
     #[tokio::test]
     async fn adjudication_recovery_preparation_refusals_retain_both_causes() {
-        for prompt_bound in [false, true] {
+        for (prompt_bound, outcome) in [false, true]
+            .into_iter()
+            .flat_map(|bound| [(bound, 1), (bound, 2)])
+        {
             let mut fixture = AdjudicationFixture::new(false, 1);
             // Reach the prompt bound within an already supported context window.
             fixture.cfg.model = "openai/gpt-5-mini".into();
-            let server = adjudication_server(vec![fixture.output(2)]).await;
+            let server = adjudication_server(vec![fixture.output(outcome)]).await;
             let client = adjudication_client(&fixture, &server);
             let user = if prompt_bound {
                 "x".repeat(crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES)
@@ -10871,7 +11494,11 @@ mod tests {
                 error
                     .error
                     .downcast_ref::<crate::adjudication::AdjudicationViolation>(),
-                Some(&crate::adjudication::AdjudicationViolation::ContradictoryRefutation)
+                if outcome == 1 {
+                    None
+                } else {
+                    Some(&crate::adjudication::AdjudicationViolation::ContradictoryRefutation)
+                }
             );
             assert!(format!("{error:#}").contains(if prompt_bound {
                 "finding adjudication correction exceeds its admitted input bound"

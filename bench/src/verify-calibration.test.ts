@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { readNamedGitBlobs } from "./git-batch-blobs";
 import { evaluatorSourceSha256 } from "./live";
 import { calibrationMain, validateCalibrationDispatch, verifyLegacyCalibration } from "./verify-calibration";
 
@@ -28,11 +29,13 @@ afterEach(async () => {
 async function fixture() {
   const directory = await mkdtemp(resolve(tmpdir(), "postil-calibration-verifier-"));
   temporary.push(directory);
-  const paths: string[] = JSON.parse(await readFile(resolve(root, "bench/evaluator-contract-sources.json"), "utf8"));
-  for (const path of [...paths, "bench/baseline-us.json", "bench/baseline-us.attestation.json", "provisional-models-us.json"]) {
+  const paths: string[] = JSON.parse(historicalBytes(historicalSource, "bench/evaluator-contract-sources.json").toString("utf8"));
+  const imports = ["bench/baseline-us.json", "bench/baseline-us.attestation.json", "provisional-models-us.json"];
+  const sourceBytes = readNamedGitBlobs(root, paths.map(path => `${historicalSource}:${path}`));
+  const importBytes = readNamedGitBlobs(root, imports.map(path => `${historicalImport}:${path}`));
+  for (const [index, path] of [...paths, ...imports].entries()) {
     await mkdir(dirname(resolve(directory, path)), { recursive: true });
-    const source = paths.includes(path) ? historicalSource : historicalImport;
-    await writeFile(resolve(directory, path), historicalBytes(source, path));
+    await writeFile(resolve(directory, path), index < paths.length ? sourceBytes[index]! : importBytes[index - paths.length]!);
   }
   return directory;
 }
@@ -50,7 +53,15 @@ async function transport() {
       statement, signature: { certificate: {} }, verifiedTimestamps: [{ type: "Tlog" }],
     } }]);
   };
-  const runGit = async (args: string[]) => execFileSync("git", args, { cwd: root });
+  const paths: string[] = JSON.parse(await readFile(resolve(historicalRoot, "bench/evaluator-contract-sources.json"), "utf8"));
+  const references = ["bench/evaluator-contract-sources.json", ...paths].map(path => `${historicalSource}:${path}`);
+  const committed = readNamedGitBlobs(root, references);
+  const objects = new Map(references.map((reference, index) => [reference, committed[index]!]));
+  const runGit = async (args: string[]) => {
+    const bytes = args[0] === "show" ? objects.get(args[1]!) : undefined;
+    if (bytes === undefined) throw new Error("Unexpected historical Git object request");
+    return bytes;
+  };
   return { root: historicalRoot, runGh, runGit, calls, statement };
 }
 
@@ -110,7 +121,7 @@ test("current evaluator sources cannot reuse the historical calibration", async 
   for (const path of paths) await cp(resolve(root, path), resolve(context.root, path));
   const baseline = JSON.parse(await readFile(resolve(context.root, "bench/baseline-us.json"), "utf8"));
   expect(await evaluatorSourceSha256()).not.toBe(baseline.corpus.evaluatorSha256);
-  await expect(verifyLegacyCalibration(context)).rejects.toThrow("evaluator is stale");
+  await expect(verifyLegacyCalibration(context)).rejects.toThrow("Unsupported legacy evaluator manifest");
   expect(context.calls).toHaveLength(0);
 });
 
@@ -220,14 +231,45 @@ fi
     expect(refused.calls.some(args => args.includes("POST"))).toBe(false);
   }
   await writeFile(baselinePath, baselineBytes);
-  await writeFile(resolve(directory, "bench/baseline-gpt6-us.attestation.json"), "");
+  const retainedBundlePath = resolve(directory, "bench/baseline-gpt6-us.attestation.json");
+  const retainedBundleBytes = await readFile(retainedBundlePath);
+  await writeFile(retainedBundlePath, "");
   const missingBundle = await run();
   expect(missingBundle.output).toContain("requires the retained baseline attestation");
   expect(missingBundle.calls.some(args => args.includes("POST"))).toBe(false);
+  await writeFile(retainedBundlePath, retainedBundleBytes);
+  const restored = await run();
+  expect(restored.code).toBe(0);
+  expect(restored.calls.find(args => args[0] === "attestation")).toEqual(verification);
+  expect(await readFile(baselinePath)).toEqual(baselineBytes);
+  expect(await readFile(retainedBundlePath)).toEqual(retainedBundleBytes);
   await writeFile(baselinePath, JSON.stringify({ profiles: { "openai/gpt-6-luna": { populated: false } } }));
   const bootstrap = await run();
   expect(bootstrap.code).toBe(0);
   expect(bootstrap.calls.some(args => args[0] === "attestation")).toBe(false);
+});
+
+test("source rollback restores the exact historical pair and refuses partial or cross-paired restoration", async () => {
+  const context = await transport();
+  const sourcePath = resolve(context.root, "bench/src/live.ts");
+  const baselinePath = resolve(context.root, "bench/baseline-us.json");
+  const bundlePath = resolve(context.root, "bench/baseline-us.attestation.json");
+  const [source, baseline, bundle] = await Promise.all([readFile(sourcePath), readFile(baselinePath), readFile(bundlePath)]);
+  const original = await verifyLegacyCalibration(context);
+  await cp(resolve(root, "bench/src/live.ts"), sourcePath);
+  await expect(verifyLegacyCalibration(context)).rejects.toThrow("evaluator is stale");
+  // An incomplete source/pair rollback and a substituted pair remain refused.
+  await writeFile(baselinePath, JSON.stringify({ ...JSON.parse(baseline.toString()), schemaVersion: 3 }));
+  await writeFile(sourcePath, source);
+  await expect(verifyLegacyCalibration(context)).rejects.toThrow("Unsupported legacy calibration artifact pair");
+  await writeFile(baselinePath, baseline);
+  await writeFile(bundlePath, JSON.stringify({ dsseEnvelope: { payload: "cross-paired" } }));
+  await expect(verifyLegacyCalibration(context)).rejects.toThrow("Unsupported legacy calibration artifact pair");
+  await writeFile(bundlePath, bundle);
+  expect(await verifyLegacyCalibration(context)).toEqual(original);
+  expect(await readFile(baselinePath)).toEqual(baseline);
+  expect(await readFile(bundlePath)).toEqual(bundle);
+  expect(context.calls.at(-1)).toContain("--source-digest");
 });
 
 test("actual evaluator, effective-launch and workflow mutations invalidate legacy freshness", async () => {

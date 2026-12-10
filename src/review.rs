@@ -637,18 +637,37 @@ pub async fn run(args: ReviewArgs) -> Result<i32> {
             );
         }
         let mut cfg = Config::load(&cwd, args.config.as_deref())?;
-        if let Some(m) = &args.model {
-            cfg.model = m.clone();
-            cfg.model_source = "command line".to_string();
-        }
-        if let Some(effort) = &args.reasoning_effort {
-            cfg.reasoning_effort = ReasoningEffort::parse("--reasoning-effort", effort)?;
-            cfg.reasoning_effort_source = "command line".to_string();
-        }
-        if let Some(effort) = &args.scorer_reasoning_effort {
-            cfg.scorer_reasoning_effort =
-                ReasoningEffort::parse("--scorer-reasoning-effort", effort)?;
-            cfg.scorer_reasoning_effort_source = "command line".to_string();
+        if cfg.uses_stored_login() {
+            let ignored = [
+                args.model.as_ref().map(|_| "--model"),
+                args.reasoning_effort.as_ref().map(|_| "--reasoning-effort"),
+                args.scorer_reasoning_effort
+                    .as_ref()
+                    .map(|_| "--scorer-reasoning-effort"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            if !ignored.is_empty() {
+                crate::progress::notice(format_args!(
+                    "postil: ignoring {} while using a stored login; the hosted service selects model and reasoning settings. Set an explicit provider API key to use these options",
+                    ignored.join(", ")
+                ));
+            }
+        } else {
+            if let Some(m) = &args.model {
+                cfg.model = m.clone();
+                cfg.model_source = "command line".to_string();
+            }
+            if let Some(effort) = &args.reasoning_effort {
+                cfg.reasoning_effort = ReasoningEffort::parse("--reasoning-effort", effort)?;
+                cfg.reasoning_effort_source = "command line".to_string();
+            }
+            if let Some(effort) = &args.scorer_reasoning_effort {
+                cfg.scorer_reasoning_effort =
+                    ReasoningEffort::parse("--scorer-reasoning-effort", effort)?;
+                cfg.scorer_reasoning_effort_source = "command line".to_string();
+            }
         }
         cfg.require_model()?;
         if let Some(fo) = &args.fail_on {
@@ -1751,19 +1770,19 @@ fn serialized_review_batch_budget_for_shape(
     suffix: &str,
     feedback: Option<&crate::review_feedback::ReviewFeedback>,
 ) -> Result<usize> {
-    let review_output_tokens = crate::llm::REVIEW_MAX_OUTPUT_TOKENS as usize;
     let mut admission_user =
         prompt::user_prompt_with_feedback(context, batch_context, max_findings, feedback);
     admission_user.push_str(suffix);
     models
         .iter()
         .map(|model| {
+            let review_output_tokens = crate::llm::review_max_output_tokens(model);
             crate::llm::serialized_review_request_bytes(
                 cfg,
                 model,
                 system,
                 &admission_user,
-                crate::llm::REVIEW_MAX_OUTPUT_TOKENS,
+                review_output_tokens,
             )
             .map(|input_bytes| {
                 // Serialized UTF-8 bytes are the established tokenizer-independent
@@ -1772,7 +1791,7 @@ fn serialized_review_batch_budget_for_shape(
                 // model context and output-token limits.
                 let input_token_upper_bound = input_bytes;
                 crate::llm::conservative_context_tokens(model)
-                    .saturating_sub(review_output_tokens)
+                    .saturating_sub(review_output_tokens as usize)
                     .saturating_sub(input_token_upper_bound)
                     .min(MAX_REVIEW_BATCH_BYTES)
             })
@@ -2888,6 +2907,8 @@ async fn review_diff_at(
                                 baseline_candidate_indices,
                                 fallback_application,
                             ));
+                        } else {
+                            crate::llm::adjudication_not_required();
                         }
                         if !cfg.scorer_enabled() && !adjudication_incomplete {
                             // Local scoring is opt-in. An adjudication-only exclusion
