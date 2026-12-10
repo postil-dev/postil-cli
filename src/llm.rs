@@ -781,6 +781,14 @@ pub(crate) fn review_max_output_tokens(model: &str) -> u32 {
     }
 }
 
+fn initial_review_output_tokens(model: &str, requested: u32) -> u32 {
+    if model.trim().eq_ignore_ascii_case("z-ai/glm-5.2") && matches!(requested, 4_000 | 8_000) {
+        LlmPhase::Review.exhausted_output_retry_max_tokens(model, requested)
+    } else {
+        requested
+    }
+}
+
 pub(crate) fn conservative_context_tokens(model: &str) -> usize {
     // Context authority is granted only to exact normalized model IDs.
     // Prefixes and substrings are configuration data, not an attestation.
@@ -2287,6 +2295,7 @@ impl LlmClient {
         user: &str,
         max_tokens: u32,
     ) -> Result<Vec<PlannedRequestPath>> {
+        let max_tokens = initial_review_output_tokens(model, max_tokens);
         let initial =
             self.planned_request_path(model, system, user, max_tokens, 0.1, LlmPhase::Review)?;
         let hostile_previous = "\0".repeat(MAX_REVIEW_RETRY_PREVIOUS_BYTES);
@@ -3966,6 +3975,7 @@ impl LlmClient {
              dyn Fn(&ModelReview) -> std::result::Result<(), ReviewValidationFailure> + Send + Sync
          ),
     ) -> std::result::Result<ModelReview, ModelError> {
+        let max_tokens = initial_review_output_tokens(model, max_tokens);
         let mut usage = Usage::default();
         let mut call_usage = Vec::new();
         let mut usage_accounting_complete = true;
@@ -9227,6 +9237,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn glm_initial_capacity_avoids_a_retry_that_exceeds_the_review_slot() {
+        // A tenth-scale mock of the observed 34s first response and 60s slot.
+        // Restarting a 27s generation after an exhausted 8k response cannot fit.
+        let slot = Duration::from_secs(6);
+        let first_delay = Duration::from_millis(3_400);
+        let restarted_delay = Duration::from_millis(2_700);
+        let single_delay = Duration::from_millis(5_400);
+        assert!(first_delay + restarted_delay > slot);
+        assert!(single_delay < slot);
+
+        let old_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"max_tokens\":8000"))
+            .respond_with(ResponseTemplate::new(200).set_delay(first_delay).set_body_json(json!({
+                "model":"z-ai/glm-5.2", "provider":"Fireworks",
+                "choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"budget exhausted"}}],
+                "usage":{"prompt_tokens":10,"completion_tokens":8000,"cost":0.000003}
+            })))
+            .expect(1)
+            .mount(&old_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"max_tokens\":32000"))
+            .respond_with(ResponseTemplate::new(200).set_delay(restarted_delay).set_body_json(json!({
+                "model":"z-ai/glm-5.2", "provider":"Fireworks",
+                "choices":[{"finish_reason":"stop","message":{"content":"{\"summary\":\"\",\"findings\":[]}"}}],
+                "usage":{"prompt_tokens":12,"completion_tokens":50,"cost":0.000004}
+            })))
+            .expect(1)
+            .mount(&old_server)
+            .await;
+        let mut old_client = pinned_route_client(&old_server);
+        old_client.request_timeout = slot;
+        old_client.review_model_timeout = Some(slot);
+        let old_operation = old_client.for_review_model_operation();
+        let mut old_usage = Usage::default();
+        let mut old_calls = Vec::new();
+        let mut old_accounting_complete = true;
+        let old_result = old_operation
+            .chat_inner(
+                "z-ai/glm-5.2",
+                None,
+                "system",
+                "user",
+                &mut old_usage,
+                &mut old_calls,
+                &mut old_accounting_complete,
+                8_000,
+                0.1,
+                LlmPhase::Review,
+                LlmCallPhase::Initial,
+                Some(ReviewRequestRoute::Source),
+            )
+            .await;
+        assert!(old_result.is_err());
+        assert_eq!(old_server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(old_usage.cost_micros, Some(3));
+
+        let new_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("\"max_tokens\":32000"))
+            .respond_with(ResponseTemplate::new(200).set_delay(single_delay).set_body_json(json!({
+                "model":"z-ai/glm-5.2", "provider":"Fireworks",
+                "choices":[{"finish_reason":"stop","message":{"content":"{\"summary\":\"\",\"findings\":[]}"}}],
+                "usage":{"prompt_tokens":12,"completion_tokens":50,"cost":0.000004}
+            })))
+            .expect(1)
+            .mount(&new_server)
+            .await;
+        let config = Config {
+            model: "z-ai/glm-5.2".into(),
+            scorer_enabled: false,
+            ..Config::default()
+        };
+        let mut client = pinned_route_client(&new_server);
+        client.request_timeout = slot;
+        client.review_model_timeout = Some(slot);
+        let review = client
+            .review_validated_with_safe_output_limit(
+                &config,
+                "system",
+                "user",
+                8_000,
+                ReviewRequestRoute::Source,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert!(review.findings.is_empty());
+        assert_eq!(new_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(review.usage.cost_micros, Some(4));
+        assert!(review.usage_accounting_complete);
+        for (requested, expected) in [(4_000, 16_000), (8_000, 32_000)] {
+            let path = client
+                .planned_review_request_paths("z-ai/glm-5.2", "system", "user", requested)
+                .unwrap();
+            assert!(
+                path.iter()
+                    .all(|call| call.attempts.iter().all(|attempt| attempt.1 == expected))
+            );
+            assert_eq!(
+                initial_review_output_tokens("provider/model", requested),
+                requested
+            );
+        }
+        assert_eq!(initial_review_output_tokens("z-ai/glm-5.2", 6_000), 6_000);
     }
 
     #[test]
