@@ -1334,6 +1334,8 @@ fn postil() -> Command {
 #[tokio::test]
 async fn transient_logout_failure_keeps_the_local_revocation_handle() {
     let server = MockServer::start().await;
+    let stored_token = fixture_credential("logout-stored-login");
+    let refresh_token = fixture_credential("logout-refresh");
     Mock::given(method("POST"))
         .and(path("/api/cli/logout"))
         .respond_with(ResponseTemplate::new(503))
@@ -1350,9 +1352,9 @@ async fn transient_logout_failure_keeps_the_local_revocation_handle() {
         serde_json::to_vec(&json!({
             "version": 3,
             "issuer": server.uri(),
-            "token": "pcli_e2e-access-not-a-real-secret",
+            "token": stored_token,
             "expiresAt": "2999-01-01T00:00:00.000Z",
-            "refreshToken": "fixture-e2e-refresh-not-a-credential",
+            "refreshToken": refresh_token,
             "refreshExpiresAt": "2999-12-01T00:00:00.000Z",
             "apiBase": "https://postil.dev/api/inference/v1",
             "org": "example",
@@ -1380,6 +1382,8 @@ async fn transient_logout_failure_keeps_the_local_revocation_handle() {
 #[tokio::test]
 async fn stored_login_refuses_an_api_base_override_before_network() {
     let server = MockServer::start().await;
+    let stored_token = fixture_credential("override-stored-login");
+    let refresh_token = fixture_credential("override-refresh");
     let dir = tempfile::tempdir().unwrap();
     let config_home = dir.path().join("config");
     let credentials_dir = config_home.join("postil");
@@ -1389,9 +1393,9 @@ async fn stored_login_refuses_an_api_base_override_before_network() {
         serde_json::to_vec(&json!({
             "version": 3,
             "issuer": "https://postil.dev",
-            "token": "pcli_e2e-access-not-a-real-secret",
+            "token": stored_token,
             "expiresAt": "2999-01-01T00:00:00.000Z",
-            "refreshToken": "fixture-e2e-refresh-not-a-credential",
+            "refreshToken": refresh_token,
             "refreshExpiresAt": "2999-12-01T00:00:00.000Z",
             "apiBase": "https://postil.dev/api/inference/v1",
             "org": "example",
@@ -1424,6 +1428,8 @@ async fn stored_login_refuses_an_api_base_override_before_network() {
 async fn explicit_byok_key_remains_valid_with_an_api_base_override() {
     let server = MockServer::start().await;
     let provider_key = fixture_credential("provider");
+    let stored_token = fixture_credential("byok-stored-login");
+    let refresh_token = fixture_credential("byok-refresh");
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("authorization", format!("Bearer {provider_key}")))
@@ -1446,9 +1452,9 @@ async fn explicit_byok_key_remains_valid_with_an_api_base_override() {
         serde_json::to_vec(&json!({
             "version": 3,
             "issuer": "https://postil.dev",
-            "token": "fixture-stored-login-token",
+            "token": stored_token,
             "expiresAt": "2999-01-01T00:00:00.000Z",
-            "refreshToken": "fixture-e2e-refresh-not-a-credential",
+            "refreshToken": refresh_token,
             "refreshExpiresAt": "2999-12-01T00:00:00.000Z",
             "apiBase": "https://postil.dev/api/inference/v1",
             "org": "example",
@@ -1487,6 +1493,8 @@ async fn explicit_byok_key_remains_valid_with_an_api_base_override() {
 #[test]
 fn stored_login_ignores_repository_and_environment_model_policy() {
     let dir = tempfile::tempdir().unwrap();
+    let stored_token = fixture_credential("repository-stored-login");
+    let endpoint_auth = fixture_credential("repository-endpoint-auth");
     let config_home = dir.path().join("config");
     let credentials_dir = config_home.join("postil");
     std::fs::create_dir_all(&credentials_dir).unwrap();
@@ -1495,7 +1503,7 @@ fn stored_login_ignores_repository_and_environment_model_policy() {
         serde_json::to_vec(&json!({
             "version": 3,
             "issuer": "https://postil.dev",
-            "token": "pcli_e2e-access-not-a-real-secret",
+            "token": stored_token,
             "expiresAt": "2999-01-01T00:00:00.000Z",
             "apiBase": "https://postil.dev/api/inference/v1",
             "org": "example",
@@ -1518,7 +1526,7 @@ fn stored_login_ignores_repository_and_environment_model_policy() {
         .env("REVIEW_SCORER_MODEL", "environment/scorer")
         .env("POSTIL_API_FORMAT", "anthropic")
         .env("POSTIL_ENDPOINT_AUTH_HEADER", "x-provider-auth")
-        .env("POSTIL_ENDPOINT_AUTH_VALUE", "fixture-value")
+        .env("POSTIL_ENDPOINT_AUTH_VALUE", endpoint_auth)
         .arg("config")
         .assert()
         .success();
@@ -1544,11 +1552,15 @@ fn stored_login_ignores_repository_and_environment_model_policy() {
 #[tokio::test]
 async fn stored_login_ignores_command_line_model_and_reasoning_policy() {
     let server = MockServer::start().await;
+    let stored_token = fixture_credential("command-stored-login");
+    let endpoint_auth = fixture_credential("command-endpoint-auth");
     let mut response = llm_content(json!([]));
     response["model"] = json!("cloud/current-model");
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
+        .and(header("authorization", format!("Bearer {stored_token}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .expect(1)
         .mount(&server)
         .await;
     let dir = tempfile::tempdir().unwrap();
@@ -1560,7 +1572,7 @@ async fn stored_login_ignores_command_line_model_and_reasoning_policy() {
         serde_json::to_vec(&json!({
             "version": 3,
             "issuer": server.uri(),
-            "token": "pcli_e2e-access-not-a-real-secret",
+            "token": stored_token,
             "expiresAt": "2999-01-01T00:00:00.000Z",
             "apiBase": server.uri(),
             "org": "example",
@@ -1576,7 +1588,7 @@ async fn stored_login_ignores_command_line_model_and_reasoning_policy() {
         .env("XDG_CONFIG_HOME", &config_home)
         .env("POSTIL_ALLOW_PRIVATE_API_BASE", "1")
         .env("POSTIL_ENDPOINT_AUTH_HEADER", "x-provider-auth")
-        .env("POSTIL_ENDPOINT_AUTH_VALUE", "fixture-value")
+        .env("POSTIL_ENDPOINT_AUTH_VALUE", endpoint_auth)
         .args([
             "review",
             "--model",
