@@ -677,12 +677,21 @@ const TIMEOUT_RETRY_CAP_SECS: u64 = 90;
 const EMPTY_RESPONSE_RETRY_TIMEOUT_SECS: u64 = 30;
 pub(crate) const REVIEW_MAX_OUTPUT_TOKENS: u32 = 16_000;
 const EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS: u32 = REVIEW_MAX_OUTPUT_TOKENS;
+const GLM_REVIEW_MAX_OUTPUT_TOKENS: u32 = 32_000;
 const MAX_REVIEW_RETRY_PREVIOUS_BYTES: usize = 16_384;
 const MAX_REVIEW_RETRY_REASON_BYTES: usize = 16_384;
 
 /// Unqualified models receive a bounded review budget. A larger bound belongs
 /// in explicit admitted-model metadata after that model proves it needs one.
 pub(crate) const REVIEW_MAX_TOKENS: u32 = 8_000;
+
+pub(crate) fn review_max_output_tokens(model: &str) -> u32 {
+    if model.trim().eq_ignore_ascii_case("z-ai/glm-5.2") {
+        GLM_REVIEW_MAX_OUTPUT_TOKENS
+    } else {
+        REVIEW_MAX_OUTPUT_TOKENS
+    }
+}
 
 pub(crate) fn conservative_context_tokens(model: &str) -> usize {
     // Context authority is granted only to exact normalized model IDs.
@@ -1789,7 +1798,16 @@ impl LlmPhase {
         }
     }
 
-    fn exhausted_output_retry_max_tokens(self, initial_max_tokens: u32) -> u32 {
+    fn exhausted_output_retry_max_tokens(self, model: &str, initial_max_tokens: u32) -> u32 {
+        // GLM exhausted both the 8k synthesis and 16k source retries with
+        // reasoning alone. Keep one retry and increase only those confirmed
+        // review budgets; other models and phases retain their existing limits.
+        if matches!(self, Self::Review)
+            && model.trim().eq_ignore_ascii_case("z-ai/glm-5.2")
+            && matches!(initial_max_tokens, 4_000 | 8_000)
+        {
+            return initial_max_tokens.saturating_mul(4);
+        }
         if matches!(
             self,
             Self::Resolution
@@ -2034,7 +2052,7 @@ impl LlmClient {
             self.ensure_review_request_fits_context(model, &initial_body, initial_max_tokens)?;
         }
 
-        let expanded_tokens = phase.exhausted_output_retry_max_tokens(initial_max_tokens);
+        let expanded_tokens = phase.exhausted_output_retry_max_tokens(model, initial_max_tokens);
         if expanded_tokens == initial_max_tokens {
             return Ok(PlannedRequestPath {
                 attempts: vec![(initial_bytes, initial_max_tokens as usize); max_attempts],
@@ -2083,7 +2101,8 @@ impl LlmClient {
             let bounded_previous = truncate_utf8_bytes(previous, previous_limit);
             let bounded_reason = truncate_utf8_bytes(reason, reason_limit);
             let retry_user = render(bounded_previous, bounded_reason);
-            let retry_max_tokens = LlmPhase::Review.exhausted_output_retry_max_tokens(max_tokens);
+            let retry_max_tokens =
+                LlmPhase::Review.exhausted_output_retry_max_tokens(model, max_tokens);
             let body = self.request_body(
                 model,
                 system,
@@ -4565,7 +4584,7 @@ impl LlmClient {
             expected_provider,
         );
         if matches!(phase, LlmPhase::Review | LlmPhase::Adjudication) {
-            let retry_max_tokens = phase.exhausted_output_retry_max_tokens(max_tokens);
+            let retry_max_tokens = phase.exhausted_output_retry_max_tokens(model, max_tokens);
             let retry_body = self.request_body_with_provider(
                 model,
                 system,
@@ -4839,8 +4858,8 @@ impl LlmClient {
                                 if summary.usage.is_none() {
                                     *usage_accounting_complete = false;
                                 }
-                                let expanded_max_tokens =
-                                    phase.exhausted_output_retry_max_tokens(request_max_tokens);
+                                let expanded_max_tokens = phase
+                                    .exhausted_output_retry_max_tokens(model, request_max_tokens);
                                 let exhausted_output_budget = summary.finish_reason.as_deref()
                                     == Some("length")
                                     && expanded_max_tokens > request_max_tokens;
@@ -8798,11 +8817,12 @@ mod tests {
     #[test]
     fn exhausted_output_retry_ceiling_is_phase_aware() {
         assert_eq!(
-            LlmPhase::Review.exhausted_output_retry_max_tokens(REVIEW_MAX_TOKENS),
+            LlmPhase::Review.exhausted_output_retry_max_tokens("provider/model", REVIEW_MAX_TOKENS),
             EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS
         );
         assert_eq!(
-            LlmPhase::Planner.exhausted_output_retry_max_tokens(PLANNER_MAX_TOKENS),
+            LlmPhase::Planner
+                .exhausted_output_retry_max_tokens("provider/model", PLANNER_MAX_TOKENS),
             PLANNER_MAX_TOKENS * 2
         );
         let scorer_tokens = scorer_max_tokens(SCORER_MAX_FINDINGS).unwrap();
@@ -8810,18 +8830,178 @@ mod tests {
             LlmPhase::Scorer {
                 expected_len: SCORER_MAX_FINDINGS,
             }
-            .exhausted_output_retry_max_tokens(scorer_tokens),
+            .exhausted_output_retry_max_tokens("provider/model", scorer_tokens),
             scorer_tokens
         );
         assert_eq!(
-            LlmPhase::Attribution.exhausted_output_retry_max_tokens(1_000),
+            LlmPhase::Attribution.exhausted_output_retry_max_tokens("provider/model", 1_000),
             1_000
         );
         assert_eq!(
-            LlmPhase::Review
-                .exhausted_output_retry_max_tokens(EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS + 1),
+            LlmPhase::Review.exhausted_output_retry_max_tokens(
+                "provider/model",
+                EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS + 1
+            ),
             EXHAUSTED_OUTPUT_RETRY_MAX_TOKENS + 1
         );
+    }
+
+    #[test]
+    fn glm_output_retry_admission_reserves_each_confirmed_route() {
+        let client = LlmClient::build(
+            &Config::default(),
+            "test-key".into(),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        for (initial, expanded) in [(4_000, 16_000), (8_000, 32_000)] {
+            let path = client
+                .planned_request_path(
+                    "z-ai/glm-5.2",
+                    "system",
+                    "user",
+                    initial,
+                    0.1,
+                    LlmPhase::Review,
+                )
+                .unwrap();
+            assert_eq!(path.attempts[0].1, initial as usize);
+            assert!(
+                path.attempts[1..]
+                    .iter()
+                    .all(|attempt| attempt.1 == expanded)
+            );
+            assert_eq!(
+                LlmPhase::Review.exhausted_output_retry_max_tokens("z-ai/glm-5.2", initial),
+                expanded as u32
+            );
+        }
+        assert_eq!(review_max_output_tokens("z-ai/glm-5.2"), 32_000);
+        assert_eq!(review_max_output_tokens("provider/model"), 16_000);
+        for model in ["provider/model", "z-ai/glm-5.2-other"] {
+            assert_eq!(
+                LlmPhase::Review.exhausted_output_retry_max_tokens(model, 8_000),
+                16_000
+            );
+        }
+        assert_eq!(
+            LlmPhase::Review.exhausted_output_retry_max_tokens("z-ai/glm-5.2", 6_000),
+            12_000
+        );
+        assert_eq!(
+            LlmPhase::Planner.exhausted_output_retry_max_tokens("z-ai/glm-5.2", 8_000),
+            16_000
+        );
+        assert_eq!(
+            LlmPhase::Scorer { expected_len: 1 }
+                .exhausted_output_retry_max_tokens("z-ai/glm-5.2", 8_000),
+            8_000
+        );
+        let user = "x".repeat(100_000);
+        assert!(
+            client
+                .planned_request_path(
+                    "z-ai/glm-5.2",
+                    "system",
+                    &user,
+                    8_000,
+                    0.1,
+                    LlmPhase::Review
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .planned_request_path(
+                    "openai/gpt-6-luna",
+                    "system",
+                    &user,
+                    8_000,
+                    0.1,
+                    LlmPhase::Review
+                )
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn glm_output_retry_preserves_usage_and_stops_after_one_expansion() {
+        for (initial, expanded, route) in [
+            (4_000, 16_000, ReviewRequestRoute::Synthesis),
+            (8_000, 32_000, ReviewRequestRoute::Source),
+        ] {
+            for first_usage in [true, false] {
+                for retry_exhausted in [true, false] {
+                    let server = MockServer::start().await;
+                    let mut first = json!({"model":"z-ai/glm-5.2","provider":"Fireworks","choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"budget exhausted"}}]});
+                    if first_usage {
+                        first["usage"] = json!({"prompt_tokens":10,"completion_tokens":initial,"cost":0.000003,"completion_tokens_details":{"reasoning_tokens":initial}});
+                    }
+                    Mock::given(method("POST"))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+                        .up_to_n_times(1)
+                        .with_priority(1)
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                    let second = if retry_exhausted {
+                        json!({"finish_reason":"length","message":{"content":null,"reasoning":"budget exhausted"}})
+                    } else {
+                        json!({"finish_reason":"stop","message":{"content":"{\"findings\":[],\"gate\":{\"blocking\":false,\"reason\":\"clean\"}}"}})
+                    };
+                    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"model":"z-ai/glm-5.2","provider":"Fireworks","choices":[second],"usage":{"prompt_tokens":12,"completion_tokens":50,"cost":0.000004}}))).with_priority(2).expect(1).mount(&server).await;
+                    let client = pinned_route_client(&server);
+                    let mut usage = Usage::default();
+                    let mut calls = Vec::new();
+                    let mut complete = true;
+                    let result = client
+                        .chat_inner(
+                            "z-ai/glm-5.2",
+                            None,
+                            "system",
+                            "user",
+                            &mut usage,
+                            &mut calls,
+                            &mut complete,
+                            initial,
+                            0.1,
+                            LlmPhase::Review,
+                            LlmCallPhase::Initial,
+                            Some(route),
+                        )
+                        .await;
+                    assert_eq!(result.is_err(), retry_exhausted);
+                    if let Ok(success) = result {
+                        let review: serde_json::Value =
+                            serde_json::from_str(&success.content).unwrap();
+                        assert_eq!(review["gate"]["blocking"], false);
+                    }
+                    let requests = server.received_requests().await.unwrap();
+                    assert_eq!(requests.len(), 2);
+                    assert_eq!(
+                        requests
+                            .iter()
+                            .map(
+                                |r| r.body_json::<serde_json::Value>().unwrap()["max_tokens"]
+                                    .as_u64()
+                                    .unwrap()
+                            )
+                            .collect::<Vec<_>>(),
+                        vec![initial as u64, expanded]
+                    );
+                    assert_eq!(calls.len(), 2);
+                    assert_eq!(complete, first_usage);
+                    assert_eq!(usage.prompt_tokens, if first_usage { 22 } else { 12 });
+                    assert_eq!(
+                        usage.completion_tokens,
+                        if first_usage { initial as u64 + 50 } else { 50 }
+                    );
+                    assert_eq!(usage.cost_micros, Some(if first_usage { 7 } else { 4 }));
+                }
+            }
+        }
     }
 
     #[test]
