@@ -18,7 +18,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::Date;
 
-use crate::adjudication::{AdjudicationResult, MAX_ADJUDICATION_OUTPUT_TOKENS};
+use crate::adjudication::{
+    ADJUDICATION_CORRECTION_SUFFIX, AdjudicationResult, MAX_ADJUDICATION_OUTPUT_TOKENS,
+};
 use crate::api_key;
 
 macro_rules! eprintln {
@@ -69,7 +71,7 @@ pub struct ScorerReview {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AdjudicationReview {
-    pub(crate) results: Vec<AdjudicationResult>,
+    pub(crate) application: crate::adjudication::AdjudicationApplication,
     pub(crate) usage: Usage,
     pub(crate) model_usage: Vec<ModelUsage>,
     pub(crate) model_incidents: Vec<ModelIncident>,
@@ -196,6 +198,17 @@ impl std::error::Error for AtomicAttributionRequestTooLarge {}
 
 #[derive(Debug)]
 struct ProviderHttpFailure(reqwest::StatusCode);
+
+#[derive(Debug)]
+struct ProviderAdmissionFailure;
+
+impl std::fmt::Display for ProviderAdmissionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("model request has no residual admitted capacity")
+    }
+}
+
+impl std::error::Error for ProviderAdmissionFailure {}
 
 impl std::fmt::Display for ProviderHttpFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -677,9 +690,11 @@ pub(crate) fn conservative_context_tokens(model: &str) -> usize {
     // Prefixes and substrings are configuration data, not an attestation.
     match model.trim().to_ascii_lowercase().as_str() {
         "z-ai/glm-5.2"
+        | "google/gemini-3.8-flash"
         | "moonshotai/kimi-k2.7-code"
         | "openai/gpt-5-mini"
         | "openai/gpt-5.6-luna"
+        | "openai/gpt-6-luna"
         | "mistralai/mistral-small-3.2-24b-instruct" => 128_000,
         // Unknown BYOK endpoints get a conservative floor rather than an
         // optimistic provider-specific assumption.
@@ -719,6 +734,8 @@ const MAX_PROVIDER_TOKEN_EXPOSURE: usize =
 const MAX_HOSTED_PLANNED_CALLS_BY_WATCHDOG: usize = 64;
 const MAX_LOGICAL_CALLS_PER_REVIEW_MODEL: usize = 2;
 const MAX_LOGICAL_CALLS_PER_SCORER_MODEL: usize = 2;
+// One initial call and one shared syntax or semantic correction.
+const MAX_LOGICAL_CALLS_PER_ADJUDICATION: usize = 2;
 const MAX_LOGICAL_CALLS_PER_RESOLUTION_MODEL: usize = 2;
 const MAX_LOGICAL_CALLS_PER_BREVITY_MODEL: usize = 1;
 const MAX_TRANSPORT_ATTEMPTS_PER_CALL: usize = TRANSIENT_RETRIES as usize + 1;
@@ -772,7 +789,7 @@ fn planned_postprocessing_calls(cfg: &Config) -> Result<usize> {
     };
     resolution_calls
         .checked_add(brevity_calls)
-        .and_then(|value| value.checked_add(1))
+        .and_then(|value| value.checked_add(MAX_LOGICAL_CALLS_PER_ADJUDICATION))
         .context("planned postprocessing call count overflowed")
 }
 
@@ -805,7 +822,11 @@ pub(crate) fn max_hosted_review_batches(cfg: &Config, planner: bool) -> Result<u
     } else {
         review_model_count
     };
-    let wave_secs = crate::review::LARGE_DIFF_LLM_REQUEST_TIMEOUT_SECS
+    // Reserve one viable attempt per operation. Preflight divides the actual
+    // phase budget across the selected waves; the request timeout is a ceiling,
+    // not a minimum allocation that excludes otherwise affordable evidence.
+    let wave_secs = RETRY_ATTEMPT_RESERVE
+        .as_secs()
         .checked_mul(
             u64::try_from(sequential_models)
                 .context("planned sequential review model count exceeds duration range")?,
@@ -1564,6 +1585,54 @@ fn retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 529)
 }
 
+fn openai_response_error_status(text: &str) -> Result<Option<reqwest::StatusCode>> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        // Invalid JSON remains subject to the existing response validation.
+        return Ok(None);
+    };
+    let choices = value.get("choices").and_then(serde_json::Value::as_array);
+    let errors = value.get("error").into_iter().chain(
+        choices
+            .into_iter()
+            .flatten()
+            .filter_map(|choice| choice.get("error")),
+    );
+    let mut selected_status = None;
+    for error in errors.filter(|error| !error.is_null()) {
+        let status = error
+            .get("code")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok())
+            .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+            .filter(|status| status.is_client_error() || status.is_server_error())
+            .filter(|_| {
+                error
+                    .get("message")
+                    .is_some_and(serde_json::Value::is_string)
+            });
+        let Some(status) = status else {
+            return Err(anyhow::Error::new(ModelContentFailure::Malformed));
+        };
+        if selected_status.is_some_and(|previous| previous != status) {
+            return Err(anyhow::Error::new(ModelContentFailure::Malformed));
+        }
+        selected_status = Some(status);
+    }
+    if selected_status.is_none()
+        && choices.into_iter().flatten().any(|choice| {
+            choice
+                .get("finish_reason")
+                .and_then(serde_json::Value::as_str)
+                == Some("error")
+        })
+    {
+        return Err(anyhow::Error::new(ModelContentFailure::NonTerminal {
+            reason: "error".to_string(),
+        }));
+    }
+    Ok(selected_status)
+}
+
 fn provider_retry_delay(retry: u32) -> Duration {
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1839,6 +1908,7 @@ impl std::error::Error for ModelContentFailure {}
 
 fn classify_chat_error(error: anyhow::Error) -> anyhow::Error {
     if error.downcast_ref::<ModelContentFailure>().is_some()
+        || error.downcast_ref::<ProviderAdmissionFailure>().is_some()
         || error.downcast_ref::<ReviewContextExceeded>().is_some()
         || error
             .downcast_ref::<AtomicAttributionIdentityFailure>()
@@ -2616,7 +2686,12 @@ impl LlmClient {
             0.0,
             LlmPhase::Adjudication,
         )?;
-        exposure.add_path(&adjudication_path, adjudication_price)?;
+        // User prompts are serialized JSON, so controls are already escaped.
+        // Quotes bound their outer serialized expansion. The correction suffix
+        // fits inside the same user-byte limit for both logical calls.
+        for _ in 0..MAX_LOGICAL_CALLS_PER_ADJUDICATION {
+            exposure.add_path(&adjudication_path, adjudication_price)?;
+        }
 
         if let Some((manifest, max_selected)) = planner {
             let user = planner_user_prompt(manifest, max_selected);
@@ -2738,10 +2813,8 @@ impl LlmClient {
             review_deadline,
             total_deadline,
         )?;
-        // The wave slot every hosted plan is priced against. It is a floor, not
-        // the slot a review ends up running under: `ensure_hosted_review_schedule`
-        // widens it once the real operation count is known. This value stands
-        // only for a review that never reaches preflight.
+        // Preflight assigns a slot from the real operation count and remaining
+        // phase budget. This default applies before a schedule is admitted.
         client.review_model_timeout = Some(timeouts.request.min(Duration::from_secs(
             crate::review::LARGE_DIFF_LLM_REQUEST_TIMEOUT_SECS,
         )));
@@ -3223,14 +3296,33 @@ impl LlmClient {
             }))
     }
 
-    pub(crate) async fn adjudicate_findings(
+    fn adjudication_trace(record: serde_json::Value) {
+        eprintln!("postil: adjudication-output {}", record);
+    }
+
+    fn adjudication_trace_for_call(mut record: serde_json::Value, phase: LlmCallPhase) {
+        record["call"] = json!(if matches!(phase, LlmCallPhase::Initial) {
+            1
+        } else {
+            2
+        });
+        record["callPhase"] = json!(phase.as_str());
+        Self::adjudication_trace(record);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn adjudicate_findings<F>(
         &self,
         model: &str,
         system: &str,
         user: &str,
         expected_len: usize,
         timeout: Duration,
-    ) -> std::result::Result<AdjudicationReview, ModelError> {
+        validate: F,
+    ) -> std::result::Result<AdjudicationReview, ModelError>
+    where
+        F: Fn(Vec<AdjudicationResult>) -> Result<crate::adjudication::AdjudicationApplication>,
+    {
         let mut client = self.clone();
         let deadline = Instant::now() + timeout;
         client.scorer_deadline = Some(
@@ -3239,51 +3331,180 @@ impl LlmClient {
         );
         let mut usage = Usage::default();
         let mut model_usage = Vec::new();
+        let mut model_incidents: Vec<ModelIncident> = Vec::new();
         let mut usage_accounting_complete = true;
-        let content = client
-            .chat_with_temperature(
-                model,
-                system,
-                user,
-                &mut usage,
-                &mut model_usage,
-                &mut usage_accounting_complete,
-                MAX_ADJUDICATION_OUTPUT_TOKENS,
-                0.0,
-                LlmPhase::Adjudication,
-                LlmCallPhase::Initial,
-            )
-            .await
-            .map_err(|error| {
-                let mut model_error = ModelError::new(error, usage, usage_accounting_complete);
-                model_error.model_usage = model_usage.clone();
-                model_error
-                    .model_incidents
-                    .push(model_error.incident(ModelIncidentPhase::Scorer));
-                model_error
-            })?;
-        let results = parse_adjudication_results(&content, expected_len).map_err(|detail| {
-            let mut error = ModelError::new(
-                anyhow!("finding adjudication output invalid: {detail}"),
-                usage,
-                usage_accounting_complete,
-            );
-            error.model_usage = model_usage.clone();
-            error.model_incidents.push(ModelIncident {
-                phase: ModelIncidentPhase::Scorer,
-                category: ModelIncidentCategory::InvalidOutput,
-                recovered: false,
-                recovery: None,
-            });
+        let mut call_phase = LlmCallPhase::Initial;
+        let mut request_user = user.to_owned();
+        let mut last_validation_error = None;
+        let failure = |cause: anyhow::Error,
+                       usage,
+                       events: Vec<ModelUsage>,
+                       incidents,
+                       complete,
+                       validation_error: Option<&anyhow::Error>| {
+            let cause = match validation_error {
+                Some(validation) => {
+                    match validation.downcast_ref::<crate::adjudication::AdjudicationViolation>() {
+                        Some(violation) => cause.context(*violation),
+                        None => cause.context(validation.to_string()),
+                    }
+                }
+                None => cause,
+            };
+            let mut error = ModelError::new(cause, usage, complete);
+            error.model_usage = events;
+            error.model_incidents = incidents;
             error
-        })?;
-        Ok(AdjudicationReview {
-            results,
+        };
+        // Syntax and semantic correction share this one operation's budget.
+        for call in 0..MAX_LOGICAL_CALLS_PER_ADJUDICATION {
+            Self::adjudication_trace_for_call(
+                adjudication_record("callStarted", "chatTerminal", "started"),
+                call_phase,
+            );
+            let previous_events = model_usage.len();
+            let content = client
+                .chat_with_temperature(
+                    model,
+                    system,
+                    &request_user,
+                    &mut usage,
+                    &mut model_usage,
+                    &mut usage_accounting_complete,
+                    MAX_ADJUDICATION_OUTPUT_TOKENS,
+                    0.0,
+                    LlmPhase::Adjudication,
+                    call_phase,
+                )
+                .await
+                .map_err(|cause| {
+                    Self::adjudication_trace_for_call(
+                        adjudication_chat_record(&cause, "callFailed", "chatTerminal", None),
+                        call_phase,
+                    );
+                    let mut error = failure(
+                        cause,
+                        usage,
+                        model_usage.clone(),
+                        model_incidents.clone(),
+                        usage_accounting_complete,
+                        last_validation_error.as_ref(),
+                    );
+                    let incident = error.incident(ModelIncidentPhase::Scorer);
+                    // A refused local admission is not another invalid response.
+                    if model_incidents.is_empty()
+                        || model_usage.len() > previous_events
+                        || incident.category != ModelIncidentCategory::InvalidOutput
+                    {
+                        error.model_incidents.push(incident);
+                    }
+                    error
+                })?;
+            let (application, correction_phase) =
+                match parse_adjudication_results(&content, expected_len, Some(call_phase)) {
+                    Ok(results) => {
+                        let application = validate(results);
+                        let recoverable = application.as_ref().err().is_some_and(|error| {
+                            error
+                                .downcast_ref::<crate::adjudication::AdjudicationViolation>()
+                                .is_some()
+                        });
+                        (
+                            application,
+                            recoverable.then_some(LlmCallPhase::SemanticRetry),
+                        )
+                    }
+                    Err(_) => (
+                        Err(anyhow!("finding adjudication syntax is invalid")),
+                        Some(LlmCallPhase::SchemaRepair),
+                    ),
+                };
+            match application {
+                Ok(application) => {
+                    client
+                        .remaining_budget(LlmPhase::Adjudication)
+                        .map_err(|cause| {
+                            let mut error = failure(
+                                cause,
+                                usage,
+                                model_usage.clone(),
+                                model_incidents.clone(),
+                                usage_accounting_complete,
+                                last_validation_error.as_ref(),
+                            );
+                            error
+                                .model_incidents
+                                .push(error.incident(ModelIncidentPhase::Scorer));
+                            error
+                        })?;
+                    for incident in &mut model_incidents {
+                        incident.recovered = true;
+                        incident.recovery = Some(ModelIncidentRecovery::Repair);
+                    }
+                    return Ok(AdjudicationReview {
+                        application,
+                        usage,
+                        model_usage,
+                        model_incidents,
+                        usage_accounting_complete,
+                    });
+                }
+                Err(cause) => {
+                    eprintln!("postil: finding adjudication validation failed: {cause:#}");
+                    last_validation_error = Some(cause);
+                    model_incidents.push(ModelIncident {
+                        phase: ModelIncidentPhase::Scorer,
+                        category: ModelIncidentCategory::InvalidOutput,
+                        recovered: false,
+                        recovery: None,
+                    });
+                }
+            }
+            let Some(next_phase) =
+                correction_phase.filter(|_| call + 1 < MAX_LOGICAL_CALLS_PER_ADJUDICATION)
+            else {
+                break;
+            };
+            let corrected = client
+                .remaining_budget(LlmPhase::Adjudication)
+                .and_then(|remaining| {
+                    ensure!(
+                        remaining.is_none_or(|remaining| remaining >= RETRY_ATTEMPT_RESERVE),
+                        "finding adjudication has no viable correction slot before its deadline"
+                    );
+                    adjudication_correction_user(user)
+                })
+                .map_err(|cause| {
+                    let mut error = failure(
+                        cause,
+                        usage,
+                        model_usage.clone(),
+                        model_incidents.clone(),
+                        usage_accounting_complete,
+                        last_validation_error.as_ref(),
+                    );
+                    if error.is_deadline_exceeded() {
+                        error
+                            .model_incidents
+                            .push(error.incident(ModelIncidentPhase::Scorer));
+                    }
+                    error
+                })?;
+            request_user = corrected;
+            call_phase = next_phase;
+            // Actual residual exposure is reserved atomically by the same
+            // provider path as the initial call, immediately before contact.
+        }
+        Err(failure(
+            last_validation_error.unwrap_or_else(|| {
+                anyhow!("finding adjudication output did not satisfy its admitted contract")
+            }),
             usage,
             model_usage,
-            model_incidents: Vec::new(),
+            model_incidents,
             usage_accounting_complete,
-        })
+            None,
+        ))
     }
 
     pub async fn resolve_uncertainty(
@@ -4482,7 +4703,66 @@ impl LlmClient {
                         add_usage(usage, response_usage);
                         return Err(error);
                     }
-                    if response.status.is_success() {
+                    // OpenRouter can commit HTTP 200 before generation fails.
+                    // Error envelopes use the existing HTTP retry and accounting
+                    // path; only successful completions require an identity echo.
+                    let status = if response.status.is_success()
+                        && self.request_decorations.api_format == ApiFormat::OpenaiCompatible
+                    {
+                        match openai_response_error_status(&response.text) {
+                            Ok(status) => status.unwrap_or(response.status),
+                            Err(error) => {
+                                if matches!(phase, LlmPhase::Adjudication) {
+                                    Self::adjudication_trace_for_call(
+                                        adjudication_chat_record(
+                                            &error,
+                                            "attemptRejected",
+                                            "endpointErrorContract",
+                                            Some(attempt),
+                                        ),
+                                        call_phase,
+                                    );
+                                }
+                                if let Some(response_usage) = summary.usage {
+                                    add_usage(usage, response_usage);
+                                } else {
+                                    *usage_accounting_complete = false;
+                                }
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        response.status
+                    };
+                    if status.is_success() {
+                        eprintln!(
+                            "postil: llm response phase={} model={} attempt={} status={} elapsed={} bytes={} request_id={} response_id={} returned_model={} provider={} choices={} finish={} usage={} prompt_tokens={} completion_tokens={} reasoning_tokens={} category={}",
+                            phase.as_str(),
+                            log_text(model),
+                            retries + 1,
+                            response.status.as_u16(),
+                            elapsed,
+                            response.text.len(),
+                            response.request_id.as_deref().unwrap_or("none"),
+                            summary.response_id.as_deref().unwrap_or("none"),
+                            summary.returned_model.as_deref().unwrap_or("none"),
+                            summary.provider.as_deref().unwrap_or("none"),
+                            summary
+                                .choices
+                                .map_or_else(|| "unknown".to_string(), |count| count.to_string()),
+                            summary.finish_reason.as_deref().unwrap_or("none"),
+                            if summary.usage.is_some() {
+                                "present"
+                            } else {
+                                "missing"
+                            },
+                            summary.usage.map_or(0, |value| value.prompt_tokens),
+                            summary.usage.map_or(0, |value| value.completion_tokens),
+                            summary
+                                .reasoning_tokens
+                                .map_or_else(|| "unknown".to_string(), |value| value.to_string()),
+                            summary.error_type.as_deref().unwrap_or("none"),
+                        );
                         let actual_identity =
                             route_provider.map(|_| actual_response_identity(&response.text));
                         // A pinned route that answers without echoing its
@@ -4497,6 +4777,17 @@ impl LlmClient {
                                 expected_provider,
                             )
                         {
+                            if matches!(phase, LlmPhase::Adjudication) {
+                                Self::adjudication_trace_for_call(
+                                    adjudication_chat_record(
+                                        &error,
+                                        "attemptRejected",
+                                        "endpointContent",
+                                        Some(attempt),
+                                    ),
+                                    call_phase,
+                                );
+                            }
                             if let Some(response_usage) = summary.usage {
                                 add_usage(usage, response_usage);
                             } else {
@@ -4529,34 +4820,6 @@ impl LlmClient {
                             }
                             return Err(error);
                         }
-                        eprintln!(
-                            "postil: llm response phase={} model={} attempt={} status={} elapsed={} bytes={} request_id={} response_id={} returned_model={} provider={} choices={} finish={} usage={} prompt_tokens={} completion_tokens={} reasoning_tokens={} category={}",
-                            phase.as_str(),
-                            log_text(model),
-                            retries + 1,
-                            response.status.as_u16(),
-                            elapsed,
-                            response.text.len(),
-                            response.request_id.as_deref().unwrap_or("none"),
-                            summary.response_id.as_deref().unwrap_or("none"),
-                            summary.returned_model.as_deref().unwrap_or("none"),
-                            summary.provider.as_deref().unwrap_or("none"),
-                            summary
-                                .choices
-                                .map_or_else(|| "unknown".to_string(), |count| count.to_string()),
-                            summary.finish_reason.as_deref().unwrap_or("none"),
-                            if summary.usage.is_some() {
-                                "present"
-                            } else {
-                                "missing"
-                            },
-                            summary.usage.map_or(0, |value| value.prompt_tokens),
-                            summary.usage.map_or(0, |value| value.completion_tokens),
-                            summary
-                                .reasoning_tokens
-                                .map_or_else(|| "unknown".to_string(), |value| value.to_string()),
-                            summary.error_type.as_deref().unwrap_or("none"),
-                        );
                         let usage_before_parse = *usage;
                         match self.parse_response(&response.text, usage) {
                             Ok(content) => {
@@ -4582,6 +4845,17 @@ impl LlmClient {
                                 });
                             }
                             Err(error) => {
+                                if matches!(phase, LlmPhase::Adjudication) {
+                                    Self::adjudication_trace_for_call(
+                                        adjudication_chat_record(
+                                            &error,
+                                            "attemptRejected",
+                                            "endpointContent",
+                                            Some(attempt),
+                                        ),
+                                        call_phase,
+                                    );
+                                }
                                 let parse_added_usage = usage.prompt_tokens
                                     != usage_before_parse.prompt_tokens
                                     || usage.completion_tokens
@@ -4659,23 +4933,28 @@ impl LlmClient {
                         }
                     }
                     eprintln!(
-                        "postil: llm response phase={} model={} attempt={} status={} elapsed={} request_id={} category={} failure_source={} failure_reason={}",
+                        "postil: llm response phase={} model={} attempt={} status={} upstream_status={} elapsed={} request_id={} category={} failure_source={} failure_reason={} usage={}",
                         phase.as_str(),
                         log_text(model),
                         retries + 1,
                         response.status.as_u16(),
+                        status.as_u16(),
                         elapsed,
                         response.request_id.as_deref().unwrap_or("none"),
                         summary.error_type.as_deref().unwrap_or("unclassified"),
                         summary.failure_source.unwrap_or("unattributed"),
                         summary.failure_reason.unwrap_or("none"),
+                        if summary.usage.is_some() {
+                            "present"
+                        } else {
+                            "missing"
+                        },
                     );
                     if let Some(response_usage) = summary.usage {
                         add_usage(usage, response_usage);
                     } else {
                         *usage_accounting_complete = false;
                     }
-                    let status = response.status;
                     if timeout_status(status.as_u16()) {
                         let retry_after = response.retry_after;
                         let wait = transient_retry_wait(retry_after, phase, retries);
@@ -4792,6 +5071,9 @@ impl LlmClient {
                     }
                     return Err(error.context("request to model endpoint failed"));
                 }
+                Err(error) if error.downcast_ref::<ProviderAdmissionFailure>().is_some() => {
+                    return Err(error);
+                }
                 Err(error) => {
                     *usage_accounting_complete = false;
                     call_usage
@@ -4858,6 +5140,9 @@ impl LlmClient {
                         u.completion_tokens.unwrap_or(0),
                         u.cost.and_then(|raw| ProviderCost::parse(raw.get())),
                     );
+                }
+                if let Some(status) = openai_response_error_status(text)? {
+                    return Err(anyhow::Error::new(ProviderHttpFailure(status)));
                 }
                 let choice = parsed
                     .choices
@@ -4928,7 +5213,8 @@ impl LlmClient {
         review_route: Option<ReviewRequestRoute>,
         call_phase: LlmCallPhase,
     ) -> Result<ModelHttpResponse> {
-        self.reserve_provider_attempt(body)?;
+        self.reserve_provider_attempt(body)
+            .context(ProviderAdmissionFailure)?;
         let http = self.http_client()?;
         let mut request = match self.request_decorations.api_format {
             ApiFormat::OpenaiCompatible => {
@@ -5039,9 +5325,14 @@ impl LlmClient {
             .ok_or_else(|| anyhow!("model provider spend exposure overflowed"))?;
         let total_projected_cost = admission
             .projected_cost_exposure_micros
+            .max(admission.reported_cost_micros)
             .checked_add(projected_cost_micros)
             .ok_or_else(|| anyhow!("model provider projected cost exposure overflowed"))?;
         if self.request_decorations.hosted_price_bounds.is_some() {
+            ensure!(
+                admission.reported_token_spend < MAX_REPORTED_TOKEN_SPEND,
+                "model token spend exhausted the {MAX_REPORTED_TOKEN_SPEND} token hard cap"
+            );
             ensure!(
                 attempts <= MAX_PROVIDER_ATTEMPTS,
                 "model provider attempt hard cap ({MAX_PROVIDER_ATTEMPTS}) exceeded"
@@ -5133,16 +5424,14 @@ impl LlmClient {
 
     /// The slot one model operation may run for.
     ///
-    /// Preflight prices the plan against the wave slot and then records what
-    /// the operations it actually scheduled leave for each of them, which for a
-    /// review that fits in one wave is most of the generator phase rather than
-    /// one wave's worth of it. Before preflight, and outside hosted review, the
-    /// priced slot stands.
+    /// Preflight divides the remaining phase budget across the admitted waves.
+    /// Each operation shares its slot with retries and correction calls.
+    /// Before preflight, the configured default slot applies.
     fn scheduled_review_model_slot(&self) -> Option<Duration> {
         let base = self.review_model_timeout?;
         match self.review_model_slot_secs.load(Ordering::Relaxed) {
             0 => Some(base),
-            seconds => Some(Duration::from_secs(seconds).max(base)),
+            seconds => Some(Duration::from_secs(seconds)),
         }
     }
 
@@ -5170,7 +5459,12 @@ impl LlmClient {
             .context("hosted review schedule operation count overflowed")?;
         let operations = u32::try_from(review_model_operations)
             .context("hosted review schedule operation count exceeds duration range")?;
-        let required = slot
+        ensure!(
+            operations > 0,
+            "hosted review schedule has no model operations"
+        );
+        let minimum_slot = slot.min(RETRY_ATTEMPT_RESERVE);
+        let required = minimum_slot
             .checked_mul(operations)
             .context("hosted review schedule duration overflowed")?;
         let remaining = self
@@ -5188,15 +5482,10 @@ impl LlmClient {
             elapsed_text(required),
             elapsed_text(available),
         );
-        // The plan is priced per wave, but it is admitted as a whole, so what
-        // the phase leaves each of these operations is what each may run for.
-        // Holding them to the wave slot when the schedule is one operation wide
-        // spends a fraction of the phase and calls the rest a provider failure.
-        let widened = Duration::from_secs(available.as_secs() / u64::from(operations))
-            .min(self.request_timeout)
-            .max(slot);
+        let scheduled = Duration::from_secs(available.as_secs() / u64::from(operations))
+            .min(self.request_timeout);
         self.review_model_slot_secs
-            .store(widened.as_secs(), Ordering::Relaxed);
+            .store(scheduled.as_secs(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -5783,7 +6072,7 @@ fn safe_response_summary(
         })
     };
     let usage_value = value.get("usage").filter(|usage| usage.is_object());
-    let exact_cost = serde_json::from_str::<ChatResponse>(text)
+    let exact_cost = serde_json::from_str::<UsageResponse>(text)
         .ok()
         .and_then(|response| response.usage)
         .and_then(|usage| usage.cost)
@@ -5892,6 +6181,11 @@ fn duration_from_env(name: &str, default_secs: Option<u64>) -> Result<Option<Dur
         return Err(anyhow!("{name} must be greater than zero"));
     }
     Ok(Some(Duration::from_secs(seconds)))
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageResponse {
+    usage: Option<ChatUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6241,13 +6535,212 @@ fn parse_scores(content: &str, expected_len: usize) -> Result<Vec<FindingScore>,
         .collect::<Result<Vec<_>, String>>()
 }
 
+// This wire object has fixed keys and finite values only. Null means unavailable;
+// counts saturate independently of the authoritative parser and retries. The
+// call is the adjudication logical call (1 initial, 2 correction), scoped to
+// one operation; attempt remains the per-call transport attempt counter.
+fn adjudication_record(
+    event: &'static str,
+    stage: &'static str,
+    code: &'static str,
+) -> serde_json::Value {
+    json!({"version":1,"phase":"adjudication","event":event,"stage":stage,"code":code,
+        "call":1,"attempt":null,"expected":null,"observed":null,"field":null,"finish":null})
+}
+
+fn adjudication_chat_record(
+    error: &anyhow::Error,
+    event: &'static str,
+    stage: &'static str,
+    attempt: Option<u32>,
+) -> serde_json::Value {
+    let code = if error.downcast_ref::<DeadlineExceeded>().is_some() {
+        "deadline"
+    } else if error.downcast_ref::<ReviewContextExceeded>().is_some() {
+        "contextExceeded"
+    } else if let Some(identity) = error.downcast_ref::<AtomicAttributionIdentityFailure>() {
+        match identity {
+            AtomicAttributionIdentityFailure::Missing => "identityMissing",
+            AtomicAttributionIdentityFailure::Mismatch => "identityMismatch",
+        }
+    } else if let Some(content) = error.downcast_ref::<ModelContentFailure>() {
+        match content {
+            ModelContentFailure::Empty => "emptyContent",
+            ModelContentFailure::Malformed => "endpointMalformed",
+            ModelContentFailure::MissingChoices => "missingChoices",
+            ModelContentFailure::NonTerminal { .. } => "nonterminalStop",
+        }
+    } else if error.chain().any(|cause| {
+        cause.downcast_ref::<RequestTimedOut>().is_some()
+            || cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+            || cause
+                .downcast_ref::<ProviderHttpFailure>()
+                .is_some_and(|failure| timeout_status(failure.0.as_u16()))
+    }) {
+        "timeout"
+    } else if error.downcast_ref::<ProviderError>().is_some() {
+        "providerFailure"
+    } else {
+        "otherChatFailure"
+    };
+    let mut record = adjudication_record(event, stage, code);
+    record["attempt"] = json!(attempt.filter(|value| (1..=13).contains(value)));
+    if let Some(ModelContentFailure::NonTerminal { reason }) =
+        error.downcast_ref::<ModelContentFailure>()
+    {
+        record["finish"] = json!(match reason.as_str() {
+            "missing finish_reason" => "absent",
+            "end_turn" => "end_turn",
+            "stop_sequence" => "stop_sequence",
+            value => safe_finish_reason(value),
+        });
+    }
+    record
+}
+
+const ADJUDICATION_FIELDS: &[&str] = &[
+    "candidateId",
+    "status",
+    "revisedTitle",
+    "revisedBody",
+    "evidence",
+    "duplicateOf",
+    "scope",
+    "disposition",
+    "cause",
+    "reason",
+    "path",
+    "side",
+    "line",
+    "byteOffset",
+    "diffLine",
+    "corpusSha256",
+];
+
+fn adjudication_json_class(error: &serde_json::Error) -> (&'static str, &'static str) {
+    use serde_json::error::Category;
+    match error.classify() {
+        Category::Syntax => return ("jsonSyntax", "other"),
+        Category::Eof => return ("jsonEof", "other"),
+        Category::Io => return ("unexpectedIo", "other"),
+        Category::Data => {}
+    }
+    // Only serde's Data errors enter template refinement. Match the complete
+    // pinned template, including its generated location suffix; never scan an
+    // arbitrary provider string or expose the message/key/enum value.
+    let detail = error.to_string();
+    let suffix = format!(" at line {} column {}", error.line(), error.column());
+    let Some(message) = detail.strip_suffix(&suffix) else {
+        return ("otherData", "other");
+    };
+    for &field in ADJUDICATION_FIELDS {
+        if message == format!("missing field `{field}`") {
+            return ("missingKnownField", field);
+        }
+        if message == format!("duplicate field `{field}`") {
+            return ("duplicateKnownField", field);
+        }
+    }
+    let quoted_atom = |prefix: &str, suffix: &str| {
+        message
+            .strip_prefix(prefix)
+            .and_then(|text| text.strip_suffix(suffix))
+            .is_some_and(|atom| {
+                !atom.is_empty()
+                    && atom.len() <= 128
+                    && !atom.chars().any(|c| c == '`' || c.is_control())
+            })
+    };
+    if quoted_atom(
+        "unknown field `",
+        "`, expected one of `candidateId`, `status`, `revisedTitle`, `revisedBody`, `evidence`, `duplicateOf`, `scope`",
+    ) {
+        return ("unknownField", "other");
+    }
+    if quoted_atom(
+        "unknown variant `",
+        "`, expected one of `confirmed`, `refuted`, `unresolved`",
+    ) {
+        return ("invalidEnum", "status");
+    }
+    if [
+        "invalid type: null, expected a string",
+        "invalid type: null, expected a sequence",
+        "invalid type: boolean `true`, expected a string",
+        "invalid type: boolean `false`, expected a string",
+    ]
+    .contains(&message)
+    {
+        return ("wrongType", "other");
+    }
+    ("otherData", "other")
+}
+
+fn adjudication_count(value: usize) -> serde_json::Value {
+    if value <= 20 {
+        json!(value)
+    } else {
+        json!("overflow")
+    }
+}
+
+fn adjudication_correction_user(user: &str) -> Result<String> {
+    ensure!(
+        user.len()
+            .saturating_add(ADJUDICATION_CORRECTION_SUFFIX.len())
+            <= crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES,
+        "finding adjudication correction exceeds its admitted input bound"
+    );
+    Ok(format!("{user}{ADJUDICATION_CORRECTION_SUFFIX}"))
+}
+
 fn parse_adjudication_results(
     content: &str,
     expected_len: usize,
+    call_phase: Option<LlmCallPhase>,
 ) -> Result<Vec<AdjudicationResult>, String> {
-    let json = extract_json_array(content).ok_or("no JSON array found")?;
-    let results =
-        serde_json::from_str::<Vec<AdjudicationResult>>(json).map_err(|error| error.to_string())?;
+    let emit = |mut record: serde_json::Value| {
+        record["expected"] = adjudication_count(expected_len);
+        if let Some(phase) = call_phase {
+            LlmClient::adjudication_trace_for_call(record, phase);
+        }
+    };
+    let json = extract_json_array(content).ok_or_else(|| {
+        emit(adjudication_record(
+            "parserRejected",
+            "arrayExtraction",
+            if content.contains('[') {
+                "unclosedArray"
+            } else {
+                "noArray"
+            },
+        ));
+        "no JSON array found".to_owned()
+    })?;
+    let results = serde_json::from_str::<Vec<AdjudicationResult>>(json).map_err(|error| {
+        let (code, field) = adjudication_json_class(&error);
+        let mut record = adjudication_record("parserRejected", "resultDeserialization", code);
+        record["field"] = json!(field);
+        emit(record);
+        error.to_string()
+    })?;
+    let mut record = adjudication_record(
+        if results.len() == expected_len {
+            "parsed"
+        } else {
+            "parserRejected"
+        },
+        "resultCount",
+        if results.len() == expected_len {
+            "accepted"
+        } else {
+            "resultCountMismatch"
+        },
+    );
+    record["observed"] = adjudication_count(results.len());
+    emit(record);
     if results.len() != expected_len {
         return Err(format!(
             "expected {expected_len} adjudication result(s), got {}",
@@ -6737,17 +7230,46 @@ mod tests {
             128_000
         );
         assert_eq!(conservative_context_tokens("openai/gpt-5-mini"), 128_000);
+        assert_eq!(conservative_context_tokens("openai/gpt-6-luna"), 128_000);
+        assert_eq!(conservative_context_tokens(" OPENAI/GPT-6-LUNA "), 128_000);
+        assert_eq!(
+            conservative_context_tokens("openai/gpt-6-luna-spoof"),
+            32_000
+        );
         assert_eq!(
             conservative_context_tokens("mistralai/mistral-small-3.2-24b-instruct"),
             128_000
         );
         assert_eq!(conservative_context_tokens(" Z-AI/GLM-5.2 "), 128_000);
+        assert_eq!(
+            conservative_context_tokens(" GOOGLE/GEMINI-3.8-FLASH "),
+            128_000
+        );
+        assert_eq!(
+            conservative_context_tokens("google/gemini-3.8-flash-spoof"),
+            32_000
+        );
+        assert_eq!(
+            conservative_context_tokens("example/gemini-3.8-flash"),
+            32_000
+        );
         assert_eq!(conservative_context_tokens("example/glm-5.2"), 32_000);
         assert_eq!(conservative_context_tokens("z-ai/glm-5.2-spoof"), 32_000);
         assert_eq!(
             conservative_context_tokens("example/unknown-context"),
             32_000
         );
+    }
+
+    #[test]
+    fn pinned_local_review_cascade_has_explicit_context_metadata() {
+        for model in [
+            "z-ai/glm-5.2",
+            "google/gemini-3.8-flash",
+            "moonshotai/kimi-k2.7-code",
+        ] {
+            assert_eq!(conservative_context_tokens(model), 128_000, "{model}");
+        }
     }
 
     #[test]
@@ -7251,8 +7773,8 @@ mod tests {
             .expect("a four-batch review must schedule");
         let many_slot = many.scheduled_review_model_slot().unwrap();
         assert!(
-            many_slot >= wave_slot,
-            "a scheduled slot may never fall below the slot the plan was priced at"
+            many_slot >= RETRY_ATTEMPT_RESERVE,
+            "a scheduled slot must leave time for one bounded attempt"
         );
         assert!(
             many_slot
@@ -7288,6 +7810,49 @@ mod tests {
         assert!(
             deadline.saturating_duration_since(Instant::now()) > wave_slot,
             "the operation must run under the scheduled slot, not the priced wave slot"
+        );
+    }
+
+    #[test]
+    fn complete_hosted_source_schedule_shares_the_existing_phase_budget() {
+        let _lock = env_lock().lock().unwrap();
+        let config = Config {
+            scorer_enabled: true,
+            scorer: "openai/gpt-5.6-luna".into(),
+            ..Config::default()
+        };
+        let budget = crate::review::hosted_review_timeout_secs(&config);
+        assert_eq!(budget, 240);
+        let mut client = LlmClient::build(
+            &config,
+            "test-key".into(),
+            Duration::from_secs(420),
+            Some(Instant::now() + Duration::from_secs(budget)),
+            Some(Instant::now() + Duration::from_secs(540)),
+        )
+        .unwrap();
+        client.review_model_timeout = Some(Duration::from_secs(60));
+        assert!(max_hosted_review_batches(&config, false).unwrap() >= 14);
+        client
+            .ensure_hosted_review_schedule(&config, 14, false, 4)
+            .expect("four source waves must share the existing generation budget");
+        let slot = client.scheduled_review_model_slot().unwrap();
+        assert!(slot < Duration::from_secs(60));
+        assert!(slot >= RETRY_ATTEMPT_RESERVE);
+        assert!(slot * 4 <= Duration::from_secs(budget - 30));
+        let operation = client.for_review_model_operation();
+        assert!(
+            operation
+                .remaining_budget(LlmPhase::Review)
+                .unwrap()
+                .unwrap()
+                <= slot
+        );
+        client.review_deadline = Some(Instant::now() + Duration::from_secs(45));
+        assert!(
+            client
+                .ensure_hosted_review_schedule(&config, 14, false, 4)
+                .is_err()
         );
     }
 
@@ -7574,8 +8139,9 @@ mod tests {
                 * MAX_LOGICAL_CALLS_PER_REVIEW_MODEL as u64
                 + u64::from(MAX_ADJUDICATION_OUTPUT_TOKENS)
                     * MAX_TRANSPORT_ATTEMPTS_PER_CALL as u64
+                    * MAX_LOGICAL_CALLS_PER_ADJUDICATION as u64
         );
-        assert_eq!(admission.provider_attempts, 29);
+        assert_eq!(admission.provider_attempts, 32);
         let plan = client
             .plan_review_batches(
                 &config,
@@ -8443,9 +9009,10 @@ mod tests {
                 + compression_per_model)
                 + u64::from(MAX_ADJUDICATION_OUTPUT_TOKENS)
                     * MAX_TRANSPORT_ATTEMPTS_PER_CALL as u64
+                    * MAX_LOGICAL_CALLS_PER_ADJUDICATION as u64
         );
-        assert_eq!(admission.provider_attempts, 157);
-        assert_eq!(admission.projected_cost_micros, 314);
+        assert_eq!(admission.provider_attempts, 160);
+        assert_eq!(admission.projected_cost_micros, 320);
     }
 
     #[test]
@@ -8502,8 +9069,9 @@ mod tests {
                 * MAX_LOGICAL_CALLS_PER_REVIEW_MODEL as u64
                 + u64::from(MAX_ADJUDICATION_OUTPUT_TOKENS)
                     * MAX_TRANSPORT_ATTEMPTS_PER_CALL as u64
+                    * MAX_LOGICAL_CALLS_PER_ADJUDICATION as u64
         );
-        assert_eq!(admission.provider_attempts, 29);
+        assert_eq!(admission.provider_attempts, 32);
     }
 
     #[test]
@@ -8618,8 +9186,9 @@ mod tests {
                     * crate::brevity::MAX_COMPRESSIONS as u64
                 + u64::from(MAX_ADJUDICATION_OUTPUT_TOKENS)
                     * MAX_TRANSPORT_ATTEMPTS_PER_CALL as u64
+                    * MAX_LOGICAL_CALLS_PER_ADJUDICATION as u64
         );
-        assert_eq!(admission.provider_attempts, 184);
+        assert_eq!(admission.provider_attempts, 187);
         assert_eq!(client.admission.lock().unwrap().attempts, 0);
     }
 
@@ -8708,12 +9277,14 @@ mod tests {
             ..Config::default()
         };
         let capacity = max_hosted_review_batches(&config, true).unwrap();
-        assert_eq!(capacity, 4);
+        assert_eq!(capacity, 13);
         let review_model_count = planned_review_models(&config).len();
         let review_calls = capacity * review_model_count * MAX_LOGICAL_CALLS_PER_REVIEW_MODEL;
         let planner_calls = review_model_count * MAX_LOGICAL_CALLS_PER_REVIEW_MODEL;
         let scorer_calls = 2 * MAX_LOGICAL_CALLS_PER_SCORER_MODEL;
-        let logical_calls = review_calls + planner_calls + scorer_calls;
+        let postprocessing_calls = planned_postprocessing_calls(&config).unwrap();
+        assert_eq!(postprocessing_calls, MAX_LOGICAL_CALLS_PER_ADJUDICATION);
+        let logical_calls = review_calls + planner_calls + scorer_calls + postprocessing_calls;
 
         assert!(logical_calls <= MAX_HOSTED_PLANNED_CALLS_BY_WATCHDOG);
         assert!(logical_calls * MAX_TRANSPORT_ATTEMPTS_PER_CALL <= MAX_PROVIDER_ATTEMPTS);
@@ -8745,15 +9316,15 @@ mod tests {
             ..Config::default()
         };
         for (generator_count, scorer_count, without_planner, with_planner) in [
-            (1, 0, Some(20), Some(16)),
-            (1, 1, Some(12), Some(8)),
-            (1, 2, Some(12), Some(8)),
-            (2, 0, Some(8), Some(6)),
-            (2, 1, Some(6), Some(2)),
-            (2, 2, Some(6), Some(2)),
-            (3, 0, Some(3), Some(2)),
-            (3, 1, Some(2), None),
-            (3, 2, Some(2), None),
+            (1, 0, Some(23), Some(22)),
+            (1, 1, Some(22), Some(21)),
+            (1, 2, Some(21), Some(20)),
+            (2, 0, Some(8), Some(7)),
+            (2, 1, Some(7), Some(6)),
+            (2, 2, Some(7), Some(6)),
+            (3, 0, Some(2), Some(1)),
+            (3, 1, Some(2), Some(1)),
+            (3, 2, Some(2), Some(1)),
         ] {
             let config = config(generator_count, scorer_count);
             assert_eq!(
@@ -8781,8 +9352,8 @@ mod tests {
             ..Config::default()
         };
 
-        assert_eq!(max_hosted_review_batches(&config, false).unwrap(), 8);
-        assert_eq!(max_hosted_review_batches(&config, true).unwrap(), 4);
+        assert_eq!(max_hosted_review_batches(&config, false).unwrap(), 10);
+        assert_eq!(max_hosted_review_batches(&config, true).unwrap(), 9);
     }
 
     #[tokio::test]
@@ -8844,7 +9415,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hosted_schedule_boundary_rejects_a_seventh_batch_wave_before_provider_contact() {
+    async fn hosted_schedule_rejects_a_wave_without_one_attempt_budget_before_provider_contact() {
         let server = wiremock::MockServer::start().await;
         let config = Config {
             api_base: server.uri(),
@@ -8855,7 +9426,7 @@ mod tests {
             ..Config::default()
         };
         let deadline = Instant::now()
-            + Duration::from_secs(crate::review::HOSTED_REVIEW_SCHEDULING_RESERVE_SECS + 361);
+            + Duration::from_secs(crate::review::HOSTED_REVIEW_SCHEDULING_RESERVE_SECS + 91);
         let mut client = LlmClient::build(
             &config,
             "test-key".into(),
@@ -9072,6 +9643,212 @@ mod tests {
     }
 
     #[test]
+    fn source_packing_phase_admission_uses_original_deadline() {
+        let config = Config {
+            scorer_enabled: true,
+            scorer: crate::config::default_scorer_model().to_string(),
+            ..Config::default()
+        };
+        let generator = crate::review::hosted_review_timeout_secs(&config);
+        let limit = crate::review::MAX_LARGE_DIFF_SELECTED_BATCHES
+            .min(max_hosted_review_batches(&config, false).unwrap());
+        let concurrency = crate::review::large_diff_batch_concurrency(&config);
+        assert_eq!(
+            (
+                generator,
+                limit,
+                concurrency,
+                planned_review_models(&config).len()
+            ),
+            (240, 22, 4, 1)
+        );
+        for elapsed in [0, 70, 119, 121, 240] {
+            let started = Instant::now() - Duration::from_secs(elapsed);
+            let mut client = LlmClient::build(
+                &config,
+                format!("fixture-{}", std::process::id()),
+                Duration::from_secs(crate::review::HOSTED_LLM_REQUEST_TIMEOUT_SECS),
+                Some(started + Duration::from_secs(generator)),
+                Some(started + Duration::from_secs(crate::review::HOSTED_LLM_TOTAL_TIMEOUT_SECS)),
+            )
+            .unwrap();
+            client.review_model_timeout = Some(Duration::from_secs(
+                crate::review::LARGE_DIFF_LLM_REQUEST_TIMEOUT_SECS,
+            ));
+            let admitted = client.ensure_hosted_review_schedule(&config, limit, false, concurrency);
+            if elapsed < 120 {
+                admitted.unwrap();
+                let slot = client.scheduled_review_model_slot().unwrap();
+                assert!(slot >= RETRY_ATTEMPT_RESERVE);
+                assert!(
+                    slot.as_secs()
+                        <= (generator
+                            - elapsed
+                            - crate::review::HOSTED_REVIEW_SCHEDULING_RESERVE_SECS)
+                            / 6
+                );
+            } else {
+                let error = admitted.unwrap_err();
+                assert!(format!("{error:#}").contains(if elapsed == 240 {
+                    "deadline has already elapsed"
+                } else {
+                    "no provider request was made"
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn packed_source_bounds_do_not_admit_oversized_decorated_requests() {
+        let config = Config {
+            model: "openai/gpt-5-mini".into(),
+            scorer_enabled: false,
+            uncertainty_resolution: false,
+            concise_findings: false,
+            ..Config::default()
+        };
+        let mut client = LlmClient::build(
+            &config,
+            format!("fixture-{}", std::process::id()),
+            Duration::from_secs(1),
+            None,
+            None,
+        )
+        .unwrap();
+        client.request_decorations.hosted_price_bounds = Some(Arc::new(HashMap::from([(
+            config.model.clone(),
+            ModelPriceBound {
+                model: config.model.clone(),
+                input_micros_per_million_tokens: 1,
+                output_micros_per_million_tokens: 1,
+            },
+        )])));
+        let title = "Synthetic \"title\" 界";
+        let context = crate::prompt::PrContext {
+            repo: Some("example/project"),
+            title: Some(title),
+            body: Some("Synthetic body with \\ and Unicode"),
+            incremental: false,
+            content_policy: false,
+            change_context: None,
+        };
+        let system = crate::prompt::system_prompt(&config, trusted_date());
+        for budget in [4096, 32768] {
+            let source = format!(
+                "diff --git a/src/payload.rs b/src/payload.rs\n--- a/src/payload.rs\n+++ b/src/payload.rs\n@@ -0,0 +1 @@\n+{}\n",
+                "界\0\"\\".repeat(budget / 12)
+            );
+            let parsed = crate::diff::parse(&source);
+            let plan = crate::diff::render_review_batches(&parsed, &[], &[], budget, 1024);
+            assert!(!plan.incomplete);
+            for batch in plan.batches {
+                assert!(serde_json::to_vec(&batch).unwrap().len() - 2 <= budget);
+                let user = crate::prompt::user_prompt(&context, &batch, config.max_findings);
+                let first = vec![format!(
+                    "{user}\nSynthetic feedback: preserve exact citation grounding."
+                )];
+                let later = vec![format!("{user}\nSynthetic later-request context.")];
+                let outputs = [REVIEW_MAX_TOKENS];
+                let preflight = |first_users: &[String], later_users: &[String]| {
+                    client.preflight_review_plan_with_output_limits(
+                        &config,
+                        1,
+                        &system,
+                        ReviewPreflightPrompts {
+                            first_users,
+                            later_users,
+                            output_tokens: &outputs,
+                            scorer_system: "unused",
+                            current_utc_date: trusted_date(),
+                        },
+                        ReviewPlanSchedule {
+                            planner: None,
+                            batch_concurrency: 1,
+                        },
+                    )
+                };
+                preflight(&first, &later).unwrap();
+                let oversized = vec![format!(
+                    "{user}\nSynthetic feedback: {}",
+                    "\0".repeat(32768)
+                )];
+                for (first_users, later_users) in [(&oversized, &later), (&first, &oversized)] {
+                    let error = preflight(first_users, later_users).unwrap_err();
+                    assert!(
+                        error.downcast_ref::<ReviewContextExceeded>().is_some(),
+                        "{error:#}"
+                    );
+                }
+                let body = client.request_body(
+                    &config.model,
+                    &system,
+                    &first[0],
+                    REVIEW_MAX_TOKENS,
+                    0.1,
+                    LlmPhase::Review,
+                );
+                assert_eq!(
+                    client
+                        .planned_request_bytes(
+                            &config.model,
+                            &system,
+                            &first[0],
+                            REVIEW_MAX_TOKENS,
+                            0.1,
+                            LlmPhase::Review
+                        )
+                        .unwrap(),
+                    serde_json::to_vec(&body).unwrap().len()
+                );
+                // The independent output-retry expansion remains subject to the same context check.
+                let initial_bytes = client
+                    .planned_request_bytes(
+                        &config.model,
+                        &system,
+                        &user,
+                        REVIEW_MAX_TOKENS,
+                        0.1,
+                        LlmPhase::Review,
+                    )
+                    .unwrap();
+                let retry_user = format!(
+                    "{user}{}",
+                    "x".repeat(
+                        conservative_context_tokens(&config.model)
+                            - REVIEW_MAX_OUTPUT_TOKENS as usize
+                            + 1
+                            - initial_bytes
+                    )
+                );
+                client
+                    .ensure_review_request_fits_context(
+                        &config.model,
+                        &client.request_body(
+                            &config.model,
+                            &system,
+                            &retry_user,
+                            REVIEW_MAX_TOKENS,
+                            0.1,
+                            LlmPhase::Review,
+                        ),
+                        REVIEW_MAX_TOKENS,
+                    )
+                    .unwrap();
+                assert!(
+                    client
+                        .planned_review_request_exposure(
+                            &config.model,
+                            &system,
+                            &retry_user,
+                            REVIEW_MAX_TOKENS
+                        )
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hosted_preflight_counts_exact_hostile_json_expansion() {
         let config = Config {
             model: "provider/model".into(),
@@ -9251,15 +10028,1253 @@ mod tests {
     #[test]
     fn extracts_adjudication_array_from_fenced_output() {
         let text = "Here you go:\n```json\n[{\"candidateId\":\"candidate\",\"status\":\"unresolved\"}]\n```";
-        let results = parse_adjudication_results(text, 1).unwrap();
+        let results = parse_adjudication_results(text, 1, None).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].candidate_id, "candidate");
     }
 
     #[test]
+    fn adjudication_provenance_classifies_only_generated_serde_errors() {
+        let hostile = format!(
+            "{}{}",
+            String::from_utf8(vec![115, 107, 45]).unwrap(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let cases = [
+            (json!([{"status":"confirmed"}]).to_string(), ("missingKnownField", "candidateId")),
+            (r#"[{"candidateId":"x","candidateId":"y","status":"confirmed"}]"#.to_owned(), ("duplicateKnownField", "candidateId")),
+            (json!([{"candidateId":null,"status":"confirmed"}]).to_string(), ("wrongType", "other")),
+            (json!([{"candidateId":"x","status":&hostile}]).to_string(), ("invalidEnum", "status")),
+            (json!([{"candidateId":"x","status":"confirmed",&hostile:true}]).to_string(), ("unknownField", "other")),
+            (json!([{"candidateId":"x","status":"confirmed","scope":{"disposition":"introducedOrWorsened","reason":"x","cause":{"unexpected":&hostile}}}]).to_string(), ("otherData", "other")),
+        ];
+        for (input, expected) in cases {
+            let error = serde_json::from_str::<Vec<AdjudicationResult>>(&input).unwrap_err();
+            let actual = adjudication_json_class(&error);
+            assert_eq!(actual, expected);
+            assert!(
+                !json!({"code":actual.0,"field":actual.1})
+                    .to_string()
+                    .contains(&hostile)
+            );
+        }
+        for (input, expected) in [("[", "jsonEof"), ("[?]", "jsonSyntax")] {
+            let error = serde_json::from_str::<Vec<AdjudicationResult>>(input).unwrap_err();
+            assert_eq!(adjudication_json_class(&error).0, expected);
+        }
+        assert_eq!(adjudication_count(20), json!(20));
+        assert_eq!(adjudication_count(21), json!("overflow"));
+        assert_eq!(adjudication_count(usize::MAX), json!("overflow"));
+    }
+
+    struct AdjudicationFixture {
+        corpus: &'static str,
+        candidates: Vec<Finding>,
+        ids: Vec<String>,
+        receipt: crate::adjudication::DiffCorpusReceipt,
+        valid: AdjudicationResult,
+        cfg: Config,
+        fresh: usize,
+    }
+
+    impl AdjudicationFixture {
+        fn new(context: bool, fresh: usize) -> Self {
+            let corpus = "diff --git a/src/access.js b/src/access.js\n--- a/src/access.js\n+++ b/src/access.js\n@@ -1,4 +1,4 @@\n function authorized(age) {\n-  const ttl = 10;\n+  const ttl = 100000;\n   return age < ttl;\n }\n";
+            let candidate = Finding {
+                path: "src/access.js".into(), line: if context { 3 } else { 2 },
+                end_line: None, severity: crate::envelope::Severity::Error, kind: Kind::Risk,
+                confidence: 0.9, generator_confidence: None, scorer_confidence: None,
+                generator_kind: None, scorer_kind: None, scorer_reason: None,
+                repository_claim: None, machine_claim: None, machine_claim_deferred: false,
+                title: "Bound authorization lifetime".into(),
+                body: "The increased lifetime accepts expired access grants. Restore the short lifetime.".into(),
+                evidence: Some(if context { "  return age < ttl;" } else { "  const ttl = 100000;" }.into()), id: None,
+            };
+            let candidates = vec![candidate];
+            let ids = crate::adjudication::stable_candidate_ids("test-snapshot", &candidates);
+            let receipt = crate::adjudication::build_diff_corpus_receipt(
+                "test-snapshot",
+                corpus,
+                &candidates,
+                &ids,
+                fresh,
+            );
+            let valid = AdjudicationResult {
+                candidate_id: ids[0].clone(),
+                status: crate::adjudication::AdjudicationStatus::Confirmed,
+                revised_title: candidates[0].title.clone(),
+                revised_body: candidates[0].body.clone(),
+                evidence: candidates[0].evidence.clone().unwrap(),
+                duplicate_of: None,
+                scope: Some(crate::adjudication::ScopeAssessment {
+                    disposition: crate::adjudication::ScopeDisposition::IntroducedOrWorsened,
+                    cause: Some(crate::adjudication::CausalReference::DiffLine(
+                        crate::adjudication::DiffLineReference {
+                            diff_line: 7,
+                            corpus_sha256: receipt.corpus_sha256.clone(),
+                        },
+                    )),
+                    reason: "The changed lifetime extends authorization validity.".into(),
+                }),
+            };
+            Self {
+                corpus,
+                candidates,
+                ids,
+                receipt,
+                valid,
+                fresh,
+                cfg: Config {
+                    model: "provider/model".into(),
+                    scorer_enabled: false,
+                    api_format: ApiFormat::OpenaiCompatible,
+                    ..Config::default()
+                },
+            }
+        }
+
+        fn validate(
+            &self,
+            results: Vec<AdjudicationResult>,
+        ) -> Result<crate::adjudication::AdjudicationApplication> {
+            crate::review::apply_adjudication_results(
+                "test-snapshot",
+                &self.candidates,
+                &self.ids,
+                results,
+                self.corpus,
+                &self.receipt,
+                &crate::envelope::RepositorySearchReceipt::default(),
+                self.fresh,
+                &self.cfg,
+                &crate::diff::DiffIndex::build(&crate::diff::parse(self.corpus)),
+            )
+        }
+
+        fn output(&self, outcome: usize) -> String {
+            let mut result = self.valid.clone();
+            match outcome {
+                0 => {}
+                1 => return "invalid JSON".into(),
+                2 => {
+                    result.status = crate::adjudication::AdjudicationStatus::Refuted;
+                    result.revised_title.clear();
+                    result.revised_body.clear();
+                    result.evidence = "unsupported evidence".into();
+                    result.scope = None;
+                }
+                3 => result.candidate_id = "unknown-candidate".into(),
+                4 => result.scope = None,
+                _ => unreachable!(),
+            }
+            serde_json::to_string(&vec![result]).unwrap()
+        }
+    }
+
+    async fn adjudication_server(outputs: Vec<String>) -> MockServer {
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicU32::new(0));
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let index = calls.fetch_add(1, Ordering::Relaxed) as usize;
+                assert!(index < outputs.len(), "unexpected extra adjudication call");
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"finish_reason":"stop", "message":{"content": outputs[index]}}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":2,"cost":0.000003}
+                }))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn adjudication_client(fixture: &AdjudicationFixture, server: &MockServer) -> LlmClient {
+        let cfg = Config {
+            api_base: server.uri(),
+            ..fixture.cfg.clone()
+        };
+        let client = LlmClient::build(
+            &cfg,
+            std::process::id().to_string(),
+            Duration::from_secs(30),
+            None,
+            None,
+        )
+        .unwrap();
+        *client.http.lock().unwrap() = Some(reqwest::Client::new());
+        client
+    }
+
+    #[tokio::test]
+    async fn adjudication_admission_reserves_both_transport_paths() {
+        let mut fixture = AdjudicationFixture::new(false, 1);
+        fixture.cfg.model = "z-ai/glm-5.2".into();
+        fixture.cfg.uncertainty_resolution = false;
+        fixture.cfg.concise_findings = false;
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicU32::new(0));
+        let observed = calls.clone();
+        let repaired = fixture.output(0);
+        let unsupported_refutation = fixture.output(2);
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let call = observed.fetch_add(1, Ordering::Relaxed);
+                assert!(call < 6, "unexpected extra adjudication attempt");
+                if call % 3 < 2 {
+                    return ResponseTemplate::new(500);
+                }
+                let content = if call == 2 {
+                    &unsupported_refutation
+                } else {
+                    &repaired
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices":[{"finish_reason":"stop","message":{"content":content}}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":2,"cost":0.000003}
+                }))
+            })
+            .mount(&server)
+            .await;
+        let mut client = adjudication_client(&fixture, &server);
+        client.request_decorations.hosted_price_bounds = Some(Arc::new(HashMap::from([(
+            fixture.cfg.model.clone(),
+            ModelPriceBound {
+                model: fixture.cfg.model.clone(),
+                input_micros_per_million_tokens: 1,
+                output_micros_per_million_tokens: 1,
+            },
+        )])));
+        let users = ["candidate".to_owned()];
+        let output_tokens = [REVIEW_MAX_TOKENS];
+        let admission = client
+            .preflight_review_plan_with_output_limits(
+                &fixture.cfg,
+                1,
+                "system",
+                ReviewPreflightPrompts {
+                    first_users: &users,
+                    later_users: &users,
+                    output_tokens: &output_tokens,
+                    scorer_system: "unused",
+                    current_utc_date: trusted_date(),
+                },
+                ReviewPlanSchedule {
+                    planner: None,
+                    batch_concurrency: 1,
+                },
+            )
+            .unwrap();
+        // Two review calls have thirteen attempts each. Adjudication owns six.
+        assert_eq!(admission.provider_attempts, 26 + 6);
+        assert_eq!(planned_postprocessing_calls(&fixture.cfg).unwrap(), 2);
+        let review = client
+            .adjudicate_findings(
+                &fixture.cfg.model,
+                "system",
+                "original immutable evidence",
+                1,
+                Duration::from_secs(60),
+                |results| fixture.validate(results),
+            )
+            .await
+            .unwrap();
+        assert_eq!(review.application.kept.len(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+        assert_eq!(client.admission.lock().unwrap().attempts, 6);
+        assert_eq!(review.usage.prompt_tokens, 20);
+        assert_eq!(review.usage.completion_tokens, 4);
+        assert_eq!(review.usage.cost_micros, Some(6));
+        assert!(!review.usage_accounting_complete);
+    }
+
+    #[tokio::test]
+    async fn adjudication_admission_corrects_a_full_production_prompt() {
+        let mut fixture = AdjudicationFixture::new(false, 1);
+        fixture.cfg.model = "z-ai/glm-5.2".into();
+        let original_candidates = serde_json::to_value(&fixture.candidates).unwrap();
+        let original_citations = fixture.receipt.candidate_citations.clone();
+        fixture
+            .receipt
+            .rendered_evidence
+            .push_str(&"selected evidence window\n".repeat(4_000));
+        let user = crate::adjudication::user_prompt(
+            "test-snapshot",
+            &fixture.candidates,
+            &fixture.ids,
+            &mut fixture.receipt,
+            &crate::envelope::RepositorySearchReceipt::default(),
+        )
+        .unwrap();
+        let corrected_bytes = user.len() + ADJUDICATION_CORRECTION_SUFFIX.len();
+        let maximum = crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES;
+        assert!(corrected_bytes <= maximum);
+        assert!(maximum - corrected_bytes < 64);
+        assert!(!fixture.receipt.rendered_evidence_complete);
+        assert_eq!(fixture.receipt.candidate_citations, original_citations);
+
+        let server = adjudication_server(vec![fixture.output(2), fixture.output(0)]).await;
+        let client = adjudication_client(&fixture, &server);
+        let review = client
+            .adjudicate_findings(
+                &fixture.cfg.model,
+                "system",
+                &user,
+                1,
+                Duration::from_secs(60),
+                |results| fixture.validate(results),
+            )
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let mut expected: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(expected["messages"][1]["content"], user);
+        expected["messages"][1]["content"] =
+            json!(format!("{user}{ADJUDICATION_CORRECTION_SUFFIX}"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+            expected
+        );
+        assert_eq!(review.application.kept.len(), 1);
+        assert!(review.application.suppressed.is_empty());
+        assert_eq!(
+            serde_json::to_value(&fixture.candidates).unwrap(),
+            original_candidates
+        );
+        assert_eq!(review.usage.prompt_tokens, 20);
+        assert_eq!(review.usage.completion_tokens, 4);
+        assert_eq!(review.usage.cost_micros, Some(6));
+        assert!(review.usage_accounting_complete);
+        assert_eq!(review.model_incidents.len(), 1);
+        assert!(review.model_incidents[0].recovered);
+        assert_eq!(
+            review.model_incidents[0].recovery,
+            Some(ModelIncidentRecovery::Repair)
+        );
+        assert_eq!(
+            review.model_usage[1].phase,
+            Some(ModelUsagePhase::SemanticRetry)
+        );
+    }
+
+    #[test]
+    fn adjudication_admission_prompt_bound_covers_the_correction() {
+        let mut client = LlmClient::build(
+            &Config::default(),
+            std::process::id().to_string(),
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .unwrap();
+        let price = ModelPriceBound {
+            model: "z-ai/glm-5.2".into(),
+            input_micros_per_million_tokens: 1,
+            output_micros_per_million_tokens: 1,
+        };
+        client.request_decorations.hosted_price_bounds = Some(Arc::new(HashMap::from([(
+            price.model.clone(),
+            price.clone(),
+        )])));
+        let maximum = crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES;
+        let system = crate::adjudication::system_prompt(trusted_date());
+        let planned = client
+            .planned_request_path(
+                "z-ai/glm-5.2",
+                &system,
+                &"\"".repeat(maximum),
+                MAX_ADJUDICATION_OUTPUT_TOKENS,
+                0.0,
+                LlmPhase::Adjudication,
+            )
+            .unwrap();
+        let mut exposure = PlannedExposure::default();
+        exposure.add_path(&planned, &price).unwrap();
+        exposure.add_path(&planned, &price).unwrap();
+        for atom in ["\"", "\\", "é", "\\u0000", "\\u001f", "\\n"] {
+            let user = atom.repeat((maximum - ADJUDICATION_CORRECTION_SUFFIX.len()) / atom.len());
+            let corrected = adjudication_correction_user(&user).unwrap();
+            assert!(corrected.len() <= maximum);
+            for actual in [&user, &corrected] {
+                let body = client.request_body(
+                    "z-ai/glm-5.2",
+                    &system,
+                    actual,
+                    MAX_ADJUDICATION_OUTPUT_TOKENS,
+                    0.0,
+                    LlmPhase::Adjudication,
+                );
+                let bytes = serialized_provider_request_bytes(&body, "test request").unwrap();
+                assert!(planned.attempts.iter().all(|(limit, _)| bytes <= *limit));
+                // Generate every possible transport count up to the complete
+                // initial-plus-correction path for each prompt boundary.
+                for attempts in 1..=6 {
+                    *client.admission.lock().unwrap() = Default::default();
+                    for _ in 0..attempts {
+                        client.reserve_provider_attempt(&body).unwrap();
+                        let observed = client.admission.lock().unwrap();
+                        assert!(observed.attempts <= exposure.attempts);
+                        assert!(observed.input_bytes <= exposure.input_bytes);
+                        assert!(observed.output_token_exposure <= exposure.output_tokens);
+                        assert!(
+                            observed.projected_cost_exposure_micros
+                                <= exposure.projected_cost_micros
+                        );
+                        assert!(
+                            observed.projected_cost_exposure_micros
+                                <= HOSTED_OPERATION_COST_CAP_MICROS
+                        );
+                    }
+                    assert_eq!(client.admission.lock().unwrap().attempts, attempts);
+                }
+            }
+        }
+        // The production constructor serializes its entire evidence payload.
+        // Every control byte is escaped before outer request serialization.
+        for byte in 0..=31u8 {
+            let user = serde_json::to_string(&json!({
+                "evidence": char::from(byte).to_string().repeat(1_500),
+            }))
+            .unwrap();
+            assert!(user.bytes().all(|byte| byte >= 32));
+            let corrected = adjudication_correction_user(&user).unwrap();
+            let body = client.request_body(
+                "z-ai/glm-5.2",
+                &system,
+                &corrected,
+                MAX_ADJUDICATION_OUTPUT_TOKENS,
+                0.0,
+                LlmPhase::Adjudication,
+            );
+            let bytes = serialized_provider_request_bytes(&body, "test request").unwrap();
+            assert!(planned.attempts.iter().all(|(limit, _)| bytes <= *limit));
+        }
+    }
+
+    #[test]
+    fn adjudication_admission_correction_rejects_an_underfunded_plan() {
+        let config = Config {
+            model: "z-ai/glm-5.2".into(),
+            scorer_enabled: false,
+            uncertainty_resolution: false,
+            concise_findings: false,
+            ..Config::default()
+        };
+        let mut client = LlmClient::build(
+            &config,
+            std::process::id().to_string(),
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .unwrap();
+        let users = ["candidate".to_owned()];
+        let output_tokens = [REVIEW_MAX_TOKENS];
+        let review_paths = client
+            .planned_review_request_paths(&config.model, "system", &users[0], REVIEW_MAX_TOKENS)
+            .unwrap();
+        let system = crate::adjudication::system_prompt(trusted_date());
+        let user = "\"".repeat(crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES);
+        let adjudication_path = client
+            .planned_request_path(
+                &config.model,
+                &system,
+                &user,
+                MAX_ADJUDICATION_OUTPUT_TOKENS,
+                0.0,
+                LlmPhase::Adjudication,
+            )
+            .unwrap();
+        let old_output = review_paths
+            .iter()
+            .chain([&adjudication_path])
+            .flat_map(|path| &path.attempts)
+            .map(|(_, tokens)| *tokens as u64)
+            .sum::<u64>();
+        let price = ModelPriceBound {
+            model: config.model.clone(),
+            input_micros_per_million_tokens: 0,
+            // Leave room for per-attempt rounding below the projection cap.
+            output_micros_per_million_tokens: (HOSTED_ADMISSION_PROJECTION_CAP_MICROS - 1_000)
+                * 1_000_000
+                / old_output,
+        };
+        let mut omitted = PlannedExposure::default();
+        for path in review_paths.iter().chain([&adjudication_path]) {
+            omitted.add_path(path, &price).unwrap();
+        }
+        assert!(client.validate_hosted_exposure("test", &omitted).is_ok());
+        let mut complete = PlannedExposure::default();
+        complete.add_exposure(&omitted).unwrap();
+        complete.add_path(&adjudication_path, &price).unwrap();
+        assert!(complete.projected_cost_micros > HOSTED_ADMISSION_PROJECTION_CAP_MICROS);
+        client.request_decorations.hosted_price_bounds =
+            Some(Arc::new(HashMap::from([(config.model.clone(), price)])));
+        let error = client
+            .preflight_review_plan_with_output_limits(
+                &config,
+                1,
+                "system",
+                ReviewPreflightPrompts {
+                    first_users: &users,
+                    later_users: &users,
+                    output_tokens: &output_tokens,
+                    scorer_system: "unused",
+                    current_utc_date: trusted_date(),
+                },
+                ReviewPlanSchedule {
+                    planner: None,
+                    batch_concurrency: 1,
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("admission projection cap"));
+        assert_eq!(client.admission.lock().unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn adjudication_admission_competing_reservations_preserve_the_spend_cap() {
+        for remaining in 0..=4 {
+            let config = Config {
+                model: "provider/model".into(),
+                ..Config::default()
+            };
+            let mut client = LlmClient::build(
+                &config,
+                std::process::id().to_string(),
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .unwrap();
+            let price = ModelPriceBound {
+                model: config.model.clone(),
+                input_micros_per_million_tokens: 1,
+                output_micros_per_million_tokens: 1,
+            };
+            client.request_decorations.hosted_price_bounds = Some(Arc::new(HashMap::from([(
+                config.model.clone(),
+                price.clone(),
+            )])));
+            let body = client.request_body(
+                &config.model,
+                "system",
+                "immutable evidence",
+                MAX_ADJUDICATION_OUTPUT_TOKENS,
+                0.0,
+                LlmPhase::Adjudication,
+            );
+            let bytes = serialized_provider_request_bytes(&body, "test request").unwrap();
+            let cost = projected_request_cost_micros(
+                bytes,
+                MAX_ADJUDICATION_OUTPUT_TOKENS as usize,
+                &price,
+            )
+            .unwrap();
+            client
+                .admission
+                .lock()
+                .unwrap()
+                .projected_cost_exposure_micros =
+                HOSTED_OPERATION_COST_CAP_MICROS - remaining * cost;
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let client = Arc::new(client);
+            let workers = (0..4)
+                .map(|_| {
+                    let client = client.clone();
+                    let barrier = barrier.clone();
+                    let body = body.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let accepted = client.reserve_provider_attempt(&body).is_ok();
+                        assert!(
+                            client
+                                .admission
+                                .lock()
+                                .unwrap()
+                                .projected_cost_exposure_micros
+                                <= HOSTED_OPERATION_COST_CAP_MICROS
+                        );
+                        accepted
+                    })
+                })
+                .collect::<Vec<_>>();
+            let accepted = workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|accepted| *accepted)
+                .count();
+            let admission = client.admission.lock().unwrap();
+            assert_eq!(accepted as u64, remaining);
+            assert_eq!(admission.attempts, accepted);
+            assert_eq!(admission.input_bytes, accepted * bytes);
+            assert_eq!(
+                admission.output_token_exposure,
+                accepted * MAX_ADJUDICATION_OUTPUT_TOKENS as usize
+            );
+            assert_eq!(
+                admission.projected_cost_exposure_micros,
+                HOSTED_OPERATION_COST_CAP_MICROS
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adjudication_recovery_generated_outcomes_share_one_correction() {
+        // Exhaustive generated outcome pairs exercise the real parser and the
+        // complete caller validator, including its applied-result guard.
+        for context in [false, true] {
+            for fresh in [0, 1] {
+                let mut fixture = AdjudicationFixture::new(context, fresh);
+                fixture.cfg.model = "z-ai/glm-5.2".into();
+                fixture.cfg.uncertainty_resolution = false;
+                fixture.cfg.concise_findings = false;
+                for first in 0..5 {
+                    for second in 0..5 {
+                        let first_valid = first == 0 || (first == 4 && !context);
+                        let eligible = (1..=3).contains(&first) || (first == 4 && context);
+                        let second_valid = second == 0 || (second == 4 && !context);
+                        let server = adjudication_server(vec![
+                            fixture.output(first),
+                            fixture.output(second),
+                        ])
+                        .await;
+                        let mut client = adjudication_client(&fixture, &server);
+                        client.request_decorations.hosted_price_bounds =
+                            Some(Arc::new(HashMap::from([(
+                                fixture.cfg.model.clone(),
+                                ModelPriceBound {
+                                    model: fixture.cfg.model.clone(),
+                                    input_micros_per_million_tokens: 10_000,
+                                    output_micros_per_million_tokens: 100_000,
+                                },
+                            )])));
+                        let original = serde_json::to_value(&fixture.candidates).unwrap();
+                        let user = "original immutable evidence";
+                        let users = [user.to_owned()];
+                        let output_tokens = [REVIEW_MAX_TOKENS];
+                        let planned = client
+                            .preflight_review_plan_with_output_limits(
+                                &fixture.cfg,
+                                1,
+                                "system",
+                                ReviewPreflightPrompts {
+                                    first_users: &users,
+                                    later_users: &users,
+                                    output_tokens: &output_tokens,
+                                    scorer_system: "unused",
+                                    current_utc_date: trusted_date(),
+                                },
+                                ReviewPlanSchedule {
+                                    planner: None,
+                                    batch_concurrency: 1,
+                                },
+                            )
+                            .unwrap();
+                        assert_eq!(planned.provider_attempts, 32);
+                        let result = client
+                            .adjudicate_findings(
+                                &fixture.cfg.model,
+                                "system",
+                                user,
+                                1,
+                                Duration::from_secs(60),
+                                |results| fixture.validate(results),
+                            )
+                            .await;
+                        let count = if first_valid || !eligible { 1 } else { 2 };
+                        let requests = server.received_requests().await.unwrap();
+                        let observed = client.admission.lock().unwrap();
+                        assert!(observed.attempts <= 6);
+                        assert_eq!(observed.attempts, requests.len());
+                        assert!(observed.input_bytes as u64 <= planned.serialized_input_bytes);
+                        assert!(observed.output_token_exposure as u64 <= planned.output_tokens);
+                        assert!(
+                            observed.projected_cost_exposure_micros
+                                <= planned.projected_cost_micros
+                        );
+                        assert!(
+                            observed.projected_cost_exposure_micros
+                                <= HOSTED_OPERATION_COST_CAP_MICROS
+                        );
+                        drop(observed);
+                        assert_eq!(requests.len(), count, "{context}/{fresh}/{first}/{second}");
+                        assert_eq!(
+                            result.is_ok(),
+                            first_valid || (eligible && second_valid),
+                            "{context}/{fresh}/{first}/{second}: {result:?}"
+                        );
+                        assert_eq!(serde_json::to_value(&fixture.candidates).unwrap(), original);
+                        let (usage, events, incidents) = match &result {
+                            Ok(review) => {
+                                assert_eq!(review.application.kept.len(), 1);
+                                assert!(review.application.suppressed.is_empty());
+                                assert!(review.application.resolved_indices.is_empty());
+                                assert_eq!(
+                                    review.application.kept[0].severity,
+                                    crate::envelope::Severity::Error
+                                );
+                                assert_eq!(review.model_incidents.len(), count - 1);
+                                assert!(review.model_incidents.iter().all(|i| i.recovered
+                                    && i.recovery == Some(ModelIncidentRecovery::Repair)));
+                                (review.usage, &review.model_usage, &review.model_incidents)
+                            }
+                            Err(error) => {
+                                assert!(error.model_incidents.iter().all(|i| !i.recovered));
+                                assert_eq!(error.model_incidents.len(), count);
+                                (error.usage(), &error.model_usage, &error.model_incidents)
+                            }
+                        };
+                        assert_eq!(usage.prompt_tokens, 10 * count as u64);
+                        assert_eq!(usage.completion_tokens, 2 * count as u64);
+                        assert_eq!(usage.cost_micros, Some(3 * count as u64));
+                        assert_eq!(events.len(), count);
+                        assert_eq!(client.admission.lock().unwrap().attempts, count);
+                        assert_eq!(
+                            incidents.len(),
+                            if result.is_ok() { count - 1 } else { count }
+                        );
+                        for (ordinal, event) in events.iter().enumerate() {
+                            assert_eq!(event.call_ordinal, Some(ordinal as u32 + 1));
+                            assert_eq!(event.attempt, Some(1));
+                            assert!(event.accounting_complete);
+                        }
+                        if count == 2 {
+                            assert_eq!(
+                                events[1].phase,
+                                Some(if first == 1 {
+                                    ModelUsagePhase::SchemaRepair
+                                } else {
+                                    ModelUsagePhase::SemanticRetry
+                                })
+                            );
+                            let mut expected: serde_json::Value =
+                                serde_json::from_slice(&requests[0].body).unwrap();
+                            expected["messages"][1]["content"] =
+                                json!(format!("{user}{ADJUDICATION_CORRECTION_SUFFIX}"));
+                            assert_eq!(
+                                serde_json::from_slice::<serde_json::Value>(&requests[1].body)
+                                    .unwrap(),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn adjudication_recovery_residual_caps_are_atomic_and_do_not_change_initial_admission() {
+        for (cap, outcome) in (0..7).flat_map(|cap| [(cap, 2), (cap, 3)]) {
+            let fixture = AdjudicationFixture::new(false, 1);
+            let server = adjudication_server(vec![fixture.output(outcome)]).await;
+            let mut client = adjudication_client(&fixture, &server);
+            client.request_decorations.hosted_price_bounds = Some(Arc::new(HashMap::from([(
+                fixture.cfg.model.clone(),
+                ModelPriceBound {
+                    model: fixture.cfg.model.clone(),
+                    input_micros_per_million_tokens: 1,
+                    output_micros_per_million_tokens: 1,
+                },
+            )])));
+            let competing = client.clone();
+            let error = client
+                .adjudicate_findings(
+                    &fixture.cfg.model,
+                    "system",
+                    "user",
+                    1,
+                    Duration::from_secs(60),
+                    |results| {
+                        let mut admission = competing.admission.lock().unwrap();
+                        match cap {
+                            0 => admission.attempts = MAX_PROVIDER_ATTEMPTS,
+                            1 => admission.input_bytes = MAX_PROVIDER_INPUT_BYTES,
+                            2 => {
+                                admission.output_token_exposure = MAX_PROVIDER_OUTPUT_TOKEN_EXPOSURE
+                            }
+                            3 => admission.token_exposure_upper_bound = MAX_PROVIDER_TOKEN_EXPOSURE,
+                            4 => {
+                                admission.projected_cost_exposure_micros =
+                                    HOSTED_OPERATION_COST_CAP_MICROS
+                            }
+                            5 => admission.reported_cost_micros = HOSTED_OPERATION_COST_CAP_MICROS,
+                            6 => admission.reported_token_spend = MAX_REPORTED_TOKEN_SPEND,
+                            _ => unreachable!(),
+                        }
+                        drop(admission);
+                        fixture.validate(results)
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1,
+                "cap={cap}"
+            );
+            assert_eq!(error.usage().cost_micros, Some(3));
+            assert_eq!(error.model_usage.len(), 1);
+            assert_eq!(error.model_incidents.len(), 1);
+            assert_eq!(
+                error.model_incidents[0].category,
+                ModelIncidentCategory::InvalidOutput
+            );
+            assert!(!error.model_incidents[0].recovered);
+            assert!(error.usage_accounting_complete());
+            assert!(!error.is_provider());
+            assert!(!error.is_deadline_exceeded());
+            assert!(!error.is_timeout());
+            assert!(
+                error
+                    .error
+                    .downcast_ref::<ProviderAdmissionFailure>()
+                    .is_some()
+            );
+            assert_eq!(
+                error
+                    .error
+                    .downcast_ref::<crate::adjudication::AdjudicationViolation>(),
+                Some(&if outcome == 3 {
+                    crate::adjudication::AdjudicationViolation::UnknownCandidateIdentity
+                } else {
+                    crate::adjudication::AdjudicationViolation::ContradictoryRefutation
+                })
+            );
+            assert!(format!("{error:#}").contains("no residual admitted capacity"));
+            assert!(format!("{error:#}").contains(match cap {
+                0 => "model provider attempt hard cap",
+                1 => "model provider input hard cap",
+                2 => "model provider output exposure hard cap",
+                3 => "model token exposure exceeded",
+                4 | 5 => "model provider projected cost exposure exceeded",
+                6 => "model token spend exhausted",
+                _ => unreachable!(),
+            }));
+            assert_eq!(
+                crate::review::adjudication_failure_finding(&error).title,
+                "Model output could not be validated"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adjudication_recovery_deadline_and_cancellation_never_accept_an_application() {
+        for outcome in [0, 2, 3] {
+            let fixture = AdjudicationFixture::new(false, 1);
+            let server = adjudication_server(vec![fixture.output(outcome)]).await;
+            let client = adjudication_client(&fixture, &server);
+            let error = client
+                .adjudicate_findings(
+                    &fixture.cfg.model,
+                    "system",
+                    "user",
+                    1,
+                    Duration::from_millis(100),
+                    |results| {
+                        std::thread::sleep(Duration::from_millis(110));
+                        fixture.validate(results)
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(error.is_deadline_exceeded());
+            assert!(!error.is_provider());
+            assert!(error.is_timeout());
+            assert!(error.error.downcast_ref::<DeadlineExceeded>().is_some());
+            assert!(format!("{error:#}").contains("LLM total deadline exceeded"));
+            assert_eq!(
+                error
+                    .error
+                    .downcast_ref::<crate::adjudication::AdjudicationViolation>(),
+                match outcome {
+                    2 => Some(&crate::adjudication::AdjudicationViolation::ContradictoryRefutation),
+                    3 =>
+                        Some(&crate::adjudication::AdjudicationViolation::UnknownCandidateIdentity),
+                    _ => None,
+                }
+            );
+            assert_eq!(error.model_usage.len(), 1);
+            assert!(error.usage_accounting_complete());
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(error.usage().cost_micros, Some(3));
+            assert!(error.model_incidents.iter().all(|i| !i.recovered));
+        }
+        let fixture = AdjudicationFixture::new(false, 1);
+        let server = adjudication_server(vec![fixture.output(2), fixture.output(0)]).await;
+        let client = adjudication_client(&fixture, &server);
+        let notify = tokio::sync::Notify::new();
+        let operation = client.adjudicate_findings(
+            &fixture.cfg.model,
+            "system",
+            "user",
+            1,
+            Duration::from_secs(60),
+            |results| {
+                notify.notify_one();
+                fixture.validate(results)
+            },
+        );
+        tokio::pin!(operation);
+        tokio::select! { biased;
+            _ = notify.notified() => {},
+            _ = &mut operation => panic!("cancelled adjudication returned an application"),
+        }
+        assert!(server.received_requests().await.unwrap().len() <= 2);
+    }
+
+    #[tokio::test]
+    async fn adjudication_recovery_preparation_refusals_retain_both_causes() {
+        for prompt_bound in [false, true] {
+            let mut fixture = AdjudicationFixture::new(false, 1);
+            // Reach the prompt bound within an already supported context window.
+            fixture.cfg.model = "openai/gpt-5-mini".into();
+            let server = adjudication_server(vec![fixture.output(2)]).await;
+            let client = adjudication_client(&fixture, &server);
+            let user = if prompt_bound {
+                "x".repeat(crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES)
+            } else {
+                "user".to_owned()
+            };
+            let error = client
+                .adjudicate_findings(
+                    &fixture.cfg.model,
+                    "system",
+                    &user,
+                    1,
+                    if prompt_bound {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(1)
+                    },
+                    |results| fixture.validate(results),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(
+                error
+                    .error
+                    .downcast_ref::<crate::adjudication::AdjudicationViolation>(),
+                Some(&crate::adjudication::AdjudicationViolation::ContradictoryRefutation)
+            );
+            assert!(format!("{error:#}").contains(if prompt_bound {
+                "finding adjudication correction exceeds its admitted input bound"
+            } else {
+                "finding adjudication has no viable correction slot before its deadline"
+            }));
+            assert!(!error.is_provider());
+            assert!(!error.is_deadline_exceeded());
+            assert!(!error.is_timeout());
+            assert_eq!(error.usage().cost_micros, Some(3));
+            assert_eq!(error.model_usage.len(), 1);
+            assert!(error.usage_accounting_complete());
+            assert_eq!(error.model_incidents.len(), 1);
+            assert_eq!(
+                error.model_incidents[0].category,
+                ModelIncidentCategory::InvalidOutput
+            );
+            assert!(!error.model_incidents[0].recovered);
+            assert_eq!(
+                crate::review::adjudication_failure_finding(&error).title,
+                "Model output could not be validated"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adjudication_recovery_provider_failures_never_create_another_semantic_attempt() {
+        for (repair, context, unknown) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let fixture = AdjudicationFixture::new(context, 1);
+            let server = MockServer::start().await;
+            if repair {
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{"finish_reason":"stop","message":{"content":fixture.output(if unknown { 3 } else if context { 4 } else { 2 })}}],
+                        "usage":{"prompt_tokens":10,"completion_tokens":2,"cost":0.000003}
+                    })))
+                    .with_priority(1).up_to_n_times(1).mount(&server).await;
+            }
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(403))
+                .with_priority(2)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = adjudication_client(&fixture, &server);
+            let error = client
+                .adjudicate_findings(
+                    &fixture.cfg.model,
+                    "system",
+                    "user",
+                    1,
+                    Duration::from_secs(60),
+                    |results| fixture.validate(results),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.is_provider());
+            assert!(!error.is_deadline_exceeded());
+            assert!(!error.is_timeout());
+            assert_eq!(
+                error.error.downcast_ref::<ProviderHttpFailure>().unwrap().0,
+                reqwest::StatusCode::FORBIDDEN
+            );
+            assert!(error.error.downcast_ref::<ProviderError>().is_some());
+            if !repair {
+                assert!(
+                    error
+                        .error
+                        .downcast_ref::<crate::adjudication::AdjudicationViolation>()
+                        .is_none()
+                );
+            }
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                if repair { 2 } else { 1 }
+            );
+            assert_eq!(
+                error
+                    .model_incidents
+                    .iter()
+                    .filter(|i| i.category == ModelIncidentCategory::InvalidOutput)
+                    .count(),
+                usize::from(repair)
+            );
+            assert!(error.model_incidents.iter().all(|i| !i.recovered));
+            let finding = crate::review::adjudication_failure_finding(&error);
+            assert_eq!(
+                finding.path,
+                if repair {
+                    crate::envelope::OPERATIONAL_PATH
+                } else {
+                    crate::envelope::PROVIDER_PATH
+                }
+            );
+            if repair {
+                assert_eq!(finding.title, "Model output could not be validated");
+                assert_eq!(error.usage().cost_micros, Some(3));
+                assert_eq!(error.model_usage.len(), 2);
+                assert_eq!(
+                    error.model_usage[1].phase,
+                    Some(ModelUsagePhase::SemanticRetry)
+                );
+                assert!(!error.usage_accounting_complete());
+                assert_eq!(
+                    error
+                        .error
+                        .downcast_ref::<crate::adjudication::AdjudicationViolation>(),
+                    Some(&if unknown {
+                        crate::adjudication::AdjudicationViolation::UnknownCandidateIdentity
+                    } else if context {
+                        crate::adjudication::AdjudicationViolation::MissingCausalReference
+                    } else {
+                        crate::adjudication::AdjudicationViolation::ContradictoryRefutation
+                    })
+                );
+                assert!(format!("{error:#}").contains("403"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn adjudication_recovery_only_typed_rule_errors_take_the_semantic_edge() {
+        let fixture = AdjudicationFixture::new(true, 1);
+        let missing = serde_json::from_str::<Vec<AdjudicationResult>>(&fixture.output(4)).unwrap();
+        let error = fixture.validate(missing).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::adjudication::AdjudicationViolation>(),
+            Some(&crate::adjudication::AdjudicationViolation::MissingCausalReference)
+        );
+        let fixture = AdjudicationFixture::new(false, 0);
+        let unknown = serde_json::from_str::<Vec<AdjudicationResult>>(&fixture.output(3)).unwrap();
+        let error = fixture.validate(unknown).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::adjudication::AdjudicationViolation>(),
+            Some(&crate::adjudication::AdjudicationViolation::UnknownCandidateIdentity)
+        );
+        assert_eq!(
+            error.to_string(),
+            "adjudication returned an unknown candidate identity"
+        );
+        let refuted = serde_json::from_str::<Vec<AdjudicationResult>>(&fixture.output(2)).unwrap();
+        let error = crate::adjudication::validate_results(
+            "test-snapshot",
+            &fixture.candidates,
+            &fixture.ids,
+            &refuted,
+            fixture.corpus,
+            &fixture.receipt,
+            &crate::envelope::RepositorySearchReceipt::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::adjudication::AdjudicationViolation>(),
+            Some(&crate::adjudication::AdjudicationViolation::ContradictoryRefutation)
+        );
+        let error = fixture.validate(refuted).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::adjudication::AdjudicationViolation>(),
+            Some(&crate::adjudication::AdjudicationViolation::ContradictoryRefutation)
+        );
+        let expected_cause = error.to_string();
+        let server = adjudication_server(vec![fixture.output(0)]).await;
+        let client = adjudication_client(&fixture, &server);
+        let error = client
+            .adjudicate_findings(
+                &fixture.cfg.model,
+                "system",
+                "user",
+                1,
+                Duration::from_secs(60),
+                |_| Err(anyhow!(error.to_string())),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(error.model_incidents.len(), 1);
+        assert!(format!("{error:#}").contains(&expected_cause));
+    }
+
+    #[test]
+    fn adjudication_recovery_prompt_bound_and_untyped_errors_fail_closed() {
+        let maximum = crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES;
+        assert_eq!(
+            adjudication_correction_user(
+                &"x".repeat(maximum - ADJUDICATION_CORRECTION_SUFFIX.len())
+            )
+            .unwrap()
+            .len(),
+            maximum
+        );
+        assert!(
+            adjudication_correction_user(
+                &"x".repeat(maximum - ADJUDICATION_CORRECTION_SUFFIX.len() + 1)
+            )
+            .is_err()
+        );
+        assert!(adjudication_correction_user(&"é".repeat(maximum / 2)).is_err());
+        let violation = crate::adjudication::AdjudicationViolation::ContradictoryRefutation;
+        assert!(
+            anyhow!(violation.to_string())
+                .downcast_ref::<crate::adjudication::AdjudicationViolation>()
+                .is_none()
+        );
+        assert!(
+            anyhow!(violation)
+                .context("outer context")
+                .downcast_ref::<crate::adjudication::AdjudicationViolation>()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn adjudication_provenance_pre_request_failures_have_no_attempt_usage() {
+        for (oversized, code) in [(true, "contextExceeded"), (false, "deadline")] {
+            let server = MockServer::start().await;
+            let config = Config {
+                api_base: server.uri(),
+                model: "example/unknown-context".into(),
+                ..Config::default()
+            };
+            let mut client = LlmClient::build(
+                &config,
+                std::process::id().to_string(),
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+            if !oversized {
+                client.total_deadline = Some(Instant::now());
+            }
+            let user = if oversized {
+                "x".repeat(40_000)
+            } else {
+                "[]".to_owned()
+            };
+            let error = match client
+                .adjudicate_findings(
+                    &config.model,
+                    "system",
+                    &user,
+                    1,
+                    Duration::from_secs(1),
+                    |_| unreachable!(),
+                )
+                .await
+            {
+                Ok(_) => panic!("pre-request rejection unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            assert!(error.model_usage.is_empty());
+            assert!(server.received_requests().await.unwrap().is_empty());
+            let record = adjudication_chat_record(&error.error, "callFailed", "chatTerminal", None);
+            assert_eq!(record["code"], code);
+            assert_eq!(record["attempt"], serde_json::Value::Null);
+        }
+    }
+
+    #[test]
+    fn adjudication_provenance_terminal_types_do_not_infer_success() {
+        let cases: Vec<(anyhow::Error, &str)> = vec![
+            (DeadlineExceeded(LlmPhase::Adjudication).into(), "deadline"),
+            (
+                ReviewContextExceeded {
+                    required: 2,
+                    limit: 1,
+                }
+                .into(),
+                "contextExceeded",
+            ),
+            (RequestTimedOut.into(), "timeout"),
+            (
+                AtomicAttributionIdentityFailure::Missing.into(),
+                "identityMissing",
+            ),
+            (
+                AtomicAttributionIdentityFailure::Mismatch.into(),
+                "identityMismatch",
+            ),
+            (anyhow!("unclassified local failure"), "otherChatFailure"),
+        ];
+        for (error, expected) in cases {
+            let record = adjudication_chat_record(&error, "callFailed", "chatTerminal", None);
+            assert_eq!(record["code"], expected);
+            assert_eq!(record["attempt"], serde_json::Value::Null);
+            assert!(record.to_string().len() + "postil: adjudication-output ".len() <= 512);
+        }
+        for (reason, expected) in [
+            ("length", "length"),
+            ("missing finish_reason", "absent"),
+            ("end_turn", "end_turn"),
+            ("stop_sequence", "stop_sequence"),
+            ("unrecognized", "reported"),
+        ] {
+            let error = ModelContentFailure::NonTerminal {
+                reason: reason.to_owned(),
+            }
+            .into();
+            let record =
+                adjudication_chat_record(&error, "attemptRejected", "endpointContent", Some(1));
+            assert_eq!(record["finish"], expected);
+        }
+    }
+
+    #[test]
     fn rejects_adjudication_output_without_a_json_array() {
         assert_eq!(
-            parse_adjudication_results("I could not adjudicate this finding.", 1).unwrap_err(),
+            parse_adjudication_results("I could not adjudicate this finding.", 1, None)
+                .unwrap_err(),
             "no JSON array found"
         );
     }
@@ -9743,6 +11758,7 @@ mod tests {
             cited_evidence: Some("e".into()),
             diff_hunk: "h".into(),
             related_evidence: Some("r".into()),
+            scope_evidence: None,
         }]);
         assert!(prompt.contains("\"severity\": \"warn\""));
         assert!(!prompt.contains("\"kind\":"));
@@ -10309,6 +12325,7 @@ mod tests {
     }
 
     fn pinned_route_client(server: &MockServer) -> LlmClient {
+        let _lock = env_lock().lock().unwrap();
         let config = Config {
             api_base: server.uri(),
             api_format: ApiFormat::OpenaiCompatible,
@@ -10332,11 +12349,243 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_route_retries_a_dropped_identity_echo_and_accepts_the_matching_retry() {
+    async fn http_200_upstream_errors_share_retry_budget_and_account_every_attempt() {
+        for (code, reported_usage, error_choice) in [
+            (429, true, None),
+            (503, false, None),
+            (503, true, Some(0)),
+            (503, false, Some(1)),
+            (503, true, Some(2)),
+        ] {
+            let server = MockServer::start().await;
+            let mut body = json!({"error": {"code": code, "message": "Unavailable"}});
+            if reported_usage {
+                body["usage"] =
+                    json!({"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.000003});
+            } else {
+                body["model"] = json!("provider/model");
+                body["provider"] = json!("Fireworks");
+                body["choices"] =
+                    json!([{"finish_reason": "stop", "message": {"content": "partial"}}]);
+            }
+            if let Some(index) = error_choice {
+                let error = body.as_object_mut().unwrap().remove("error").unwrap();
+                body["model"] = json!("provider/model");
+                body["provider"] = json!("Fireworks");
+                let partial = json!({"finish_reason": "error", "message": {"content": "partial"}, "error": error});
+                body["choices"] = if index == 0 {
+                    json!([partial])
+                } else if index == 2 {
+                    json!([{"error": error}])
+                } else {
+                    json!([{"finish_reason": "stop", "message": {"content": "partial"}}, partial])
+                };
+            }
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("Retry-After", "0")
+                        .set_body_json(body),
+                )
+                .up_to_n_times(3)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "model": "provider/model", "provider": "Fireworks",
+                    "choices": [{"finish_reason": "stop", "message": {"content": "complete"}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3, "cost": 0.000004}
+                })))
+                .with_priority(2)
+                .mount(&server)
+                .await;
+            let mut client = pinned_route_client(&server);
+            client.review_deadline = Some(Instant::now() + Duration::from_secs(20));
+            let mut usage = Usage::default();
+            let mut calls = Vec::new();
+            let mut complete = true;
+            let result = client
+                .chat_inner(
+                    "provider/model",
+                    None,
+                    "system",
+                    "user",
+                    &mut usage,
+                    &mut calls,
+                    &mut complete,
+                    180,
+                    0.0,
+                    LlmPhase::Review,
+                    LlmCallPhase::Initial,
+                    Some(ReviewRequestRoute::Source),
+                )
+                .await;
+            let success =
+                result.expect("upstream errors use the HTTP retry path before identity validation");
+            assert_eq!(success.content, "complete");
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+            assert_eq!(
+                calls.iter().map(|event| event.attempt).collect::<Vec<_>>(),
+                vec![Some(1), Some(2), Some(3), Some(4)]
+            );
+            assert_eq!(usage.prompt_tokens, if reported_usage { 42 } else { 12 });
+            assert_eq!(usage.completion_tokens, if reported_usage { 9 } else { 3 });
+            assert_eq!(usage.cost_micros, Some(if reported_usage { 13 } else { 4 }));
+            assert_eq!(
+                usage.provider_cost.map(|cost| cost.to_string()),
+                Some(
+                    if reported_usage {
+                        "0.000013"
+                    } else {
+                        "0.000004"
+                    }
+                    .to_string()
+                )
+            );
+            if reported_usage {
+                assert_eq!(
+                    calls
+                        .iter()
+                        .map(|call| call.cost_provider_decimal.as_deref())
+                        .collect::<Vec<_>>(),
+                    vec![
+                        Some("0.000003"),
+                        Some("0.000003"),
+                        Some("0.000003"),
+                        Some("0.000004")
+                    ]
+                );
+            }
+            assert_eq!(complete, reported_usage);
+            assert_eq!(client.admission.lock().unwrap().attempts, 4);
+            assert_eq!(
+                client.admission.lock().unwrap().reported_cost_micros,
+                if reported_usage { 13 } else { 4 }
+            );
+            assert_eq!(
+                client.admission.lock().unwrap().reported_token_spend,
+                if reported_usage { 51 } else { 15 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_200_upstream_terminal_errors_do_not_retry_missing_identity() {
+        for code in [400, 401, 503] {
+            let server = MockServer::start().await;
+            let private_message =
+                format!("private-{}", tempfile::tempdir().unwrap().path().display());
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("Retry-After", "60")
+                        .set_body_json(json!({
+                            "error": {"code": code, "message": private_message,
+                                "metadata": {"provider_code": private_message}},
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.000003}
+                        })),
+                )
+                .mount(&server)
+                .await;
+            let mut client = pinned_route_client(&server);
+            client.review_deadline = Some(Instant::now() + Duration::from_secs(5));
+            let mut usage = Usage::default();
+            let mut calls = Vec::new();
+            let mut complete = true;
+            let result = client
+                .chat_inner(
+                    "provider/model",
+                    None,
+                    "system",
+                    "user",
+                    &mut usage,
+                    &mut calls,
+                    &mut complete,
+                    180,
+                    0.0,
+                    LlmPhase::Review,
+                    LlmCallPhase::Initial,
+                    None,
+                )
+                .await;
+            let error = result.err().expect("error envelope cannot be accepted");
+            assert_eq!(
+                error
+                    .downcast_ref::<ProviderHttpFailure>()
+                    .map(|error| error.0.as_u16()),
+                Some(code)
+            );
+            assert!(!format!("{error:#}").contains(&private_message));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                (
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.cost_micros
+                ),
+                (10, 2, Some(3))
+            );
+            assert!(complete);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_200_malformed_error_never_accepts_complete_looking_content() {
+        for error in [
+            json!({}),
+            json!({"code": 200, "message": "Invalid"}),
+            json!({"code": "429", "message": "Invalid"}),
+            json!({"code": 503}),
+            json!({"code": 700, "message": "Invalid"}),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "model": "provider/model", "provider": "Fireworks", "error": error,
+                    "choices": [{"finish_reason": "stop", "message": {"content": "complete"}}]
+                })))
+                .mount(&server)
+                .await;
+            let client = pinned_route_client(&server);
+            let mut usage = Usage::default();
+            let mut calls = Vec::new();
+            let mut complete = true;
+            let result = client
+                .chat_inner(
+                    "provider/model",
+                    None,
+                    "system",
+                    "user",
+                    &mut usage,
+                    &mut calls,
+                    &mut complete,
+                    180,
+                    0.0,
+                    LlmPhase::Review,
+                    LlmCallPhase::Initial,
+                    None,
+                )
+                .await;
+            let error = result.err().expect("malformed error cannot be accepted");
+            assert!(matches!(
+                error.downcast_ref::<ModelContentFailure>(),
+                Some(ModelContentFailure::Malformed)
+            ));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(calls.len(), 1);
+            assert!(!complete);
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_route_null_error_preserves_identity_checks_and_matching_retry() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": null,
                 "choices": [{"finish_reason": "stop", "message": {"content": "unattributed"}}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2}
             })))
@@ -10348,6 +12597,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": null,
                 "model": "provider/model",
                 "provider": "Fireworks",
                 "choices": [{"finish_reason": "stop", "message": {"content": "attributed"}}],
@@ -10613,37 +12863,42 @@ mod tests {
     fn benchmark_screening_enforces_the_exact_provisional_provider_contract() {
         const CHILD_ENV: &str = "POSTIL_TEST_BENCHMARK_SCREENING_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
-            let directory = tempfile::tempdir().unwrap();
-            let profile_path = directory.path().join("screen-profile.json");
-            std::fs::write(&profile_path, include_str!("../provisional-models.json")).unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            for (route, profile) in [
+                ("azure/eu", include_str!("../provisional-models-eu.json")),
+                ("azure/us", include_str!("../provisional-models-us.json")),
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let profile_path = directory.path().join("screen-profile.json");
+                std::fs::write(&profile_path, profile).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "llm::tests::benchmark_screening_enforces_the_exact_provisional_provider_contract",
                     "--nocapture",
                 ])
-                .env(CHILD_ENV, "1")
+                .env(CHILD_ENV, route)
                 .env("POSTIL_BENCH_SCREEN_PROFILE", &profile_path)
                 .env("POSTIL_BENCH_REQUIRE_HOSTED_PROVIDER_PRIVACY", "1")
                 .env_remove("POSTIL_HOSTED_MODE")
                 .env_remove("POSTIL_QUALIFICATION_CANDIDATE_PROFILE")
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "isolated screening test failed\nstdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+                assert!(
+                    output.status.success(),
+                    "isolated screening test failed\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
             return;
         }
 
         let config = Config {
-            model: "openai/gpt-5.6-luna".into(),
+            model: "openai/gpt-6-luna".into(),
             cascade: Vec::new(),
             consensus: 1,
             scorer_enabled: true,
-            scorer: "openai/gpt-5.6-luna".into(),
+            scorer: "openai/gpt-6-luna".into(),
             scorer_fallback: String::new(),
             api_base: "https://openrouter.ai:443/api/v1".into(),
             api_format: ApiFormat::OpenaiCompatible,
@@ -10659,14 +12914,17 @@ mod tests {
         )
         .unwrap();
         let body = client.request_body(
-            "openai/gpt-5.6-luna",
+            "openai/gpt-6-luna",
             "system",
             "user",
             100,
             0.0,
             LlmPhase::Review,
         );
-        assert_eq!(body["provider"]["order"], json!(["azure/eu"]));
+        assert_eq!(
+            body["provider"]["order"],
+            json!([std::env::var(CHILD_ENV).unwrap()])
+        );
         assert_eq!(body["provider"]["allow_fallbacks"], false);
         assert_eq!(body["provider"]["data_collection"], "deny");
         assert_eq!(body["provider"]["zdr"], true);
@@ -11024,7 +13282,63 @@ mod tests {
     }
 
     #[test]
-    fn openai_length_finish_reason_rejects_complete_looking_partial_content() {
+    fn response_usage_preserves_exact_cost_without_success_choices() {
+        let body = r#"{"choices":[{"error":{"code":503,"message":"Unavailable"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"cost":0.123456789012345678}}"#;
+        let usage = safe_response_summary(body, ApiFormat::OpenaiCompatible, false)
+            .usage
+            .unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (10, 2));
+        assert_eq!(
+            usage.provider_cost.unwrap().to_string(),
+            "0.123456789012345678"
+        );
+        assert_eq!(usage.cost_micros, Some(123_457));
+    }
+
+    #[test]
+    fn http_200_error_classification_rejects_conflicting_and_malformed_choice_errors() {
+        let clean =
+            json!({"finish_reason": "stop", "message": {"content": "complete"}, "error": null});
+        let failure = json!({"finish_reason": "error", "message": {"content": "partial"},
+            "error": {"code": 503, "message": "Unavailable"}});
+        let clean_body = json!({"error": null, "choices": [clean.clone()]});
+        assert_eq!(
+            openai_response_error_status(&clean_body.to_string()).unwrap(),
+            None
+        );
+        let same_errors = json!({"error": {"code": 503, "message": "Unavailable"},
+            "choices": [failure.clone(), failure.clone()]});
+        assert_eq!(
+            openai_response_error_status(&same_errors.to_string()).unwrap(),
+            Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+        );
+        for body in [
+            json!({"error": {"code": 401, "message": "Denied"}, "choices": [failure.clone()]}),
+            json!({"choices": [failure, {"error": {"code": 429, "message": "Limited"}}]}),
+            json!({"choices": [clean.clone(), {"error": {"code": 503}}]}),
+            json!({"error": null, "choices": [clean.clone(), {"error": "invalid"}]}),
+        ] {
+            let error = openai_response_error_status(&body.to_string()).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<ModelContentFailure>(),
+                Some(ModelContentFailure::Malformed)
+            ));
+        }
+        let bare_failure = json!({"error": null, "choices": [clean,
+            {"finish_reason": "error", "message": {"content": "partial"}, "error": null}]});
+        let error = openai_response_error_status(&bare_failure.to_string()).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<ModelContentFailure>()
+                .unwrap()
+                .nonterminal_reason(),
+            Some("error")
+        );
+        assert!(error.downcast_ref::<ProviderHttpFailure>().is_none());
+    }
+
+    #[test]
+    fn openai_nonterminal_finish_reason_rejects_complete_looking_partial_content() {
         let config = Config {
             api_base: "http://127.0.0.1:1".into(),
             api_format: ApiFormat::OpenaiCompatible,
@@ -11110,8 +13424,25 @@ mod tests {
             Ok(_) => panic!("oversized request reached the provider transport"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("per-request cap"));
         assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(client.admission.lock().unwrap().attempts, 0);
+        let expected = format!(
+            "model provider request needs {} serialized bytes, exceeding the {MAX_PROVIDER_REQUEST_BYTES} byte per-request cap",
+            MAX_PROVIDER_REQUEST_BYTES + 1
+        );
+        assert_eq!(error.root_cause().to_string(), expected);
+        assert!(error.downcast_ref::<ProviderAdmissionFailure>().is_some());
+        let error = ModelError::new(classify_chat_error(error), Usage::default(), true);
+        assert!(
+            error
+                .error
+                .downcast_ref::<ProviderAdmissionFailure>()
+                .is_some()
+        );
+        assert!(!error.is_provider());
+        assert!(!error.is_timeout());
+        assert!(!error.is_deadline_exceeded());
+        assert!(format!("{error:#}").contains(&expected));
     }
 
     #[test]

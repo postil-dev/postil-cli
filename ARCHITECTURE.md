@@ -32,6 +32,9 @@ acquire diff --> parse supported lockfiles --> parse + index --> bounded evidenc
   binary, rename, mode, and dependency evidence under `.postil/change-metadata`.
   Git C-quoted paths are decoded to canonical identities, then reversibly C-quoted
   for prompt display; model citations decode back to the same forge path.
+  Incremental reviews also carry an uncitable view of the complete pull-request
+  change, without margin numbers: the raw diff up to 24 KiB, else a per-file
+  summary, dropped only when it does not fit the request budget.
 - `filter.rs`: grounding (uncited findings dropped; all-uncited = untrusted run),
   policy suppression (ignore globs, severityThreshold, minConfidence, maxFindings),
   structured retention of suppressed grounded findings, and
@@ -68,11 +71,15 @@ acquire diff --> parse supported lockfiles --> parse + index --> bounded evidenc
   provider-attempt, output-token, and worst-case token-exposure budgets before calls;
   one UTF-8 byte counts as one projected token rather than using an optimistic ratio.
   A diff that exceeds its selected-request capacity enters a deterministic large-review
-  route on every surface, including `--diff-file`. Non-hosted execution selects at most
-  24 requests. Hosted execution lowers that ceiling when the configured generator,
+  route on every surface, including `--diff-file`. Hosted reviews also use that route
+  above five source batches unless explicit bounded selection is requested.
+  Non-hosted execution selects at most 24 requests. Hosted execution lowers that ceiling when the configured generator,
   consensus, scorer, uncertainty-resolution, and finding-compression fan-out needs
-  fewer requests to stay inside the 64-call watchdog plan. The route uses at most four
-  concurrent provider calls; consensus reduces batch concurrency so combined model
+  fewer requests to stay inside the 64-call watchdog plan. Admission divides the
+  remaining generation budget across the selected batch waves, reserving time for
+  at least one bounded attempt per operation. Retries and corrections share each
+  operation's slot; completed waves do not reset the deadline or spend counters.
+  The route uses at most four concurrent provider calls; consensus reduces batch concurrency so combined model
   fan-out stays within that limit. It commits an exact hunk receipt by SHA-256 before provider
   contact. Security,
   authorization, configuration, policy, billing, migration, release-control, and
@@ -126,8 +133,19 @@ acquire diff --> parse supported lockfiles --> parse + index --> bounded evidenc
   and duplicate primaries. Later and cross-file evidence can refute stale claims. Fresh
   unresolved repository claims are suppressed, ordinary grounded unresolved findings and
   prior-ledger claims remain open, and provider or contract failure preserves every candidate.
+  Unsupported refutations of eligible fresh candidates recover only after validated scoring covers
+  every affected candidate; otherwise the invalid-output blocker remains.
   Semantic duplicates collapse across files and kinds only when one established defect remains;
   distinct defects sharing a line remain separate.
+- `prompt.rs`: optional `POSTIL_REVIEW_FEEDBACK_PATH` input binds version-1
+  conversation JSON to the exact repository, pull-request number and reviewed head.
+  Numeric actor IDs and containing-thread root IDs preserve attribution and thread binding;
+  display names do not establish authority. Bounded conversation text reaches the
+  generator, adjudicator and scorer as untrusted context, outside numbered repository
+  and PR-description evidence. Resolution and replies do not automatically dismiss
+  findings or substitute for repository-grounded refutation. Admission accounts for
+  the serialized context, and durable plan identities include its canonical bytes.
+  Reviews without feedback retain their existing prompts and plan identities.
 - `forge/`: trait + GitHub, GitLab, Bitbucket Cloud, and Azure DevOps implementations,
   with self-managed base URLs where the same API contract applies. Paginated forge
   metadata has aggregate byte and changed-file bounds. Source responses stream to

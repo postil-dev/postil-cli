@@ -8,9 +8,10 @@
 
 import { execFile as execFileCb } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { cases as fixtureInputs } from "../fixtures/cases";
@@ -24,6 +25,7 @@ import {
   parseUnifiedDiffFiles,
   plannerBatchIdForPath,
   reviewPromptFirstAddedCoordinate,
+  reviewEvidenceFromPrompt,
   reviewPromptContainsAddedCoordinate,
   safeJson,
   startMockGithub,
@@ -41,6 +43,9 @@ import {
   type QualificationPair,
 } from "./livemodels-score";
 import {
+  assertEvaluatorRuntime,
+  resolveBinaryQualificationMetadata,
+  resolveQualificationSourceAuthority,
   fetchPricing as fetchQualificationPricing,
   normalizeApiBase,
   qualificationCandidateDocument,
@@ -54,7 +59,7 @@ export const DEFAULT_QUALIFICATION_REPEATS = 5;
 export const SCORER_REASON_MAX_BYTES = 240;
 export const SCORER_MAX_P50_MS = 5_000;
 export const SCORER_MAX_P95_MS = 10_000;
-export const SCORER_MAX_CASE_MS = 20_000;
+export const SCORER_MAX_CASE_MS = 30_000;
 export const SCORER_CASE_HARNESS_ALLOWANCE_MS = 5_000;
 export const SCORER_CASE_EXEC_TIMEOUT_MS =
   2 * SCORER_MAX_CASE_MS + SCORER_CASE_HARNESS_ALLOWANCE_MS;
@@ -120,6 +125,362 @@ export interface ScorerEvalCase {
   completionTokens: number;
   costUsd: number | null;
   costProviderDecimal?: string | null;
+  diagnostics?: ScorerCaseDiagnostics;
+}
+
+type ScorerFailureSignal = "childTimeout" | "invalidEnvelope" |
+  "unsupportedRefutation" | "adjudicationValidation" | "adjudicationInvalidOutput" |
+  "adjudicationProvider" | "adjudicationUnavailable" | "upstreamTimeout" |
+  "upstreamFailure" | "upstreamHttp" | "unknown";
+
+const ADJUDICATION_VALIDATION_CODES = new Map<string, string>([
+  ["adjudication candidate count exceeds its hard bound", "candidateCountExceeded"],
+  ["adjudication must return exactly one result per candidate", "resultCountMismatch"],
+  ["adjudication candidate identity count mismatch", "candidateIdentityCountMismatch"],
+  ["adjudication candidate identities are not unique", "candidateIdentitiesNotUnique"],
+  ["adjudication returned an unknown candidate identity", "unknownCandidateIdentity"],
+  ["adjudication returned a duplicate candidate identity", "duplicateCandidateIdentity"],
+  ["factual refutation cannot carry a scope assessment", "refutationHasScope"],
+  ["pre-existing scope cannot declare a duplicate", "preExistingDuplicate"],
+  ["pre-existing scope requires an explicit factual assessment", "preExistingAssessmentMissing"],
+  ["adjudication candidate cannot duplicate itself", "selfDuplicate"],
+  ["adjudication duplicate references an unknown candidate identity", "unknownDuplicateIdentity"],
+  ["only a confirmed candidate can be collapsed as a duplicate", "unconfirmedDuplicate"],
+  ["adjudication omitted a candidate identity", "candidateIdentityMissing"],
+  ["duplicate primary disappeared", "duplicatePrimaryMissing"],
+  ["duplicate primary must be a retained confirmed candidate", "duplicatePrimaryInvalid"],
+  ["semantic duplicates must establish one identical canonical defect", "duplicateCanonicalMismatch"],
+  ["semantic duplicate must retain the more concrete primary kind", "duplicatePrimaryKindInvalid"],
+  ["adjudication direct-source receipt snapshot mismatch", "snapshotMismatch"],
+  ["adjudication candidate origin receipt mismatch", "candidateOriginMismatch"],
+  ["confirmed adjudication must include revised publication text and evidence", "confirmationTextMissing"],
+  ["confirmed adjudication evidence is not in a supplied evidence window or structured receipt", "confirmationEvidenceMissing"],
+  ["repository-dependent finding is not supported by an exact complete receipt", "repositoryClaimUnsupported"],
+  ["confirmed adjudication describes evidence boundaries", "publicationEvidenceBoundary"],
+  ["confirmed adjudication makes an undeclared repository-wide claim", "undeclaredRepositoryClaim"],
+  ["refuted adjudication cannot publish revised finding text", "refutationHasPublicationText"],
+  ["refuted adjudication must cite candidate-specific contradictory evidence", "refutationUnsupported"],
+  ["unresolved adjudication cannot publish text, evidence, or duplicate identity", "unresolvedPublication"],
+  ["scope coordinate overflow", "scopeCoordinateOverflow"],
+  ["scope evidence has an incomplete diff hunk", "incompleteScopeHunk"],
+  ["scope source coordinate is ambiguous", "ambiguousScopeCoordinate"],
+  ["scope evidence has an invalid diff hunk", "invalidScopeHunk"],
+  ["scope evidence corpus identity mismatch", "scopeCorpusMismatch"],
+  ["scope assessment requires a bounded reason", "scopeReasonInvalid"],
+  ["causal change reference exceeds its bounds", "causalReferenceBounds"],
+  ["causal change must reference an addition or deletion", "causalRoleInvalid"],
+  ["publication anchor has conflicting source roles", "anchorSourceRoleConflict"],
+  ["publication anchor has no verified source role", "anchorSourceRoleMissing"],
+  ["pre-existing scope requires an unchanged anchor and no causal change", "preExistingAnchorInvalid"],
+  ["pre-existing scope requires exact unchanged-anchor evidence", "preExistingEvidenceMissing"],
+  ["pre-existing scope requires complete candidate evidence", "preExistingEvidenceIncomplete"],
+  ["causal change is not exact changed-source evidence", "causalChangeNotExact"],
+  ["causal diff reference corpus identity mismatch", "causalDiffCorpusMismatch"],
+  ["causal diff reference has no source row", "causalDiffRowMissing"],
+  ["causal diff reference is not exact visible source evidence", "causalDiffRowNotVisible"],
+  ["causal diff reference requires file markers", "causalDiffFileMarkersMissing"],
+  ["causal change source evidence is ambiguous without an exact position", "causalPositionAmbiguous"],
+  ["long added anchor requires a bounded exact causal source slice", "causalSliceMissing"],
+  ["added anchor evidence is not an exact source slice", "addedAnchorEvidenceNotExact"],
+  ["metadata cause exceeds its evidence bound", "metadataCauseBounds"],
+  ["context-anchored confirmation requires a causal change reference", "causalChangeMissing"],
+  ["validated adjudication result disappeared", "validatedResultMissing"],
+]);
+const ADJUDICATION_VALIDATION_CODE_LIMIT = 8;
+
+interface ScorerPhaseDiagnostics {
+  attempts: number;
+  collectedResponses: number;
+  validUsageAttempts: number;
+  exactCostAttempts: number;
+  modelIdentityPresentAttempts: number;
+  providerIdentityPresentAttempts: number;
+}
+
+export interface ScorerCaseDiagnostics {
+  adjudicationOutput?: AdjudicationOutput;
+  childExitCode: number | null;
+  requiredUpstreamAttempts: 2;
+  adjudication: ScorerPhaseDiagnostics;
+  scorer: ScorerPhaseDiagnostics;
+  failureSignals: ScorerFailureSignal[];
+  adjudicationValidationCodes: string[];
+  adjudicationValidationCodesOmitted: number;
+  publicationFailureCodes: string[];
+  responses: ScorerResponseDiagnostics[];
+  responsesOmitted: number;
+}
+
+export const SCORER_DIAGNOSTIC_RESPONSE_LIMIT = 32;
+const SCORER_DIAGNOSTIC_ERROR_CODE_LIMIT = 8;
+
+// Canonical compact JSON is part of this internal wire contract. Re-encoding the
+// validated primitives also rejects duplicate keys, alternate escapes and members.
+export const ADJUDICATION_OUTPUT_PREFIX = "postil: adjudication-output ";
+const OUTPUT_FIELDS = ["candidateId", "status", "revisedTitle", "revisedBody", "evidence",
+  "duplicateOf", "scope", "disposition", "cause", "reason", "path", "side", "line",
+  "byteOffset", "diffLine", "corpusSha256", "other"] as const;
+const OUTPUT_CODES = {
+  callStarted: { chatTerminal: ["started"] },
+  attemptRejected: {
+    endpointErrorContract: ["endpointMalformed", "nonterminalStop"],
+    endpointContent: ["endpointMalformed", "missingChoices", "emptyContent", "nonterminalStop", "identityMissing", "identityMismatch"],
+  },
+  callFailed: { chatTerminal: ["endpointMalformed", "missingChoices", "emptyContent", "nonterminalStop", "identityMissing", "identityMismatch", "contextExceeded", "providerFailure", "timeout", "deadline", "otherChatFailure"] },
+  parserRejected: {
+    arrayExtraction: ["noArray", "unclosedArray"],
+    resultDeserialization: ["jsonSyntax", "jsonEof", "unexpectedIo", "missingKnownField", "unknownField", "duplicateKnownField", "invalidEnum", "wrongType", "otherData"],
+    resultCount: ["resultCountMismatch"],
+  },
+  parsed: { resultCount: ["accepted"] },
+} as const;
+type OutputCount = number | "overflow" | null;
+export interface AdjudicationOutputRecord {
+  attempt: number | null; // Local to this adjudication call, never a proxy ordinal.
+  call: 1 | 2; // Initial call or its one shared correction; not a proxy ordinal.
+  callPhase?: "initial" | "schema-repair" | "semantic-retry";
+  code: string;
+  event: keyof typeof OUTPUT_CODES;
+  expected: OutputCount;
+  field: typeof OUTPUT_FIELDS[number] | null;
+  finish: "stop" | "length" | "tool_calls" | "content_filter" | "error" | "reported" | "absent" | "end_turn" | "stop_sequence" | null;
+  observed: OutputCount;
+  phase: "adjudication";
+  stage: string;
+  version: 1;
+}
+interface AdjudicationOutput {
+  records: AdjudicationOutputRecord[];
+  malformed: number;
+  duplicates: number;
+  omitted: number;
+}
+
+export function adjudicationOutput(stderr: string): AdjudicationOutput | undefined {
+  const records: AdjudicationOutputRecord[] = [];
+  let malformed = 0;
+  let duplicates = 0;
+  const accepted = new Set<string>();
+  let omitted = 0;
+  let seen = 0;
+  const boundedIncrement = (value: number) => Math.min(65535, value + 1);
+  const ordinal = (value: unknown, max: number) => value === null ||
+    (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max);
+  const count = (value: unknown): value is OutputCount => value === null || value === "overflow" ||
+    (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 20);
+  // Ordered records intentionally bypass the legacy Set used for coarse signals.
+  for (const line of stderr.split(/\r?\n/u)) {
+    if (!line.startsWith(ADJUDICATION_OUTPUT_PREFIX)) continue;
+    if (++seen > SCORER_DIAGNOSTIC_RESPONSE_LIMIT) { omitted = boundedIncrement(omitted); continue; }
+    const raw = line.slice(ADJUDICATION_OUTPUT_PREFIX.length);
+    if (Buffer.byteLength(line, "utf8") > 512) { malformed = boundedIncrement(malformed); continue; }
+    try {
+      const value = JSON.parse(raw);
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw 0;
+      const { attempt, call, callPhase, code, event, expected, field, finish, observed, phase, stage, version } = value;
+      const phased = Object.hasOwn(value, "callPhase");
+      if (phased ? !(call === 1 && callPhase === "initial" ||
+        call === 2 && (callPhase === "schema-repair" || callPhase === "semantic-retry")) : call !== 1) throw 0;
+      if (version !== 1 || phase !== "adjudication" || typeof event !== "string" ||
+        typeof stage !== "string" || typeof code !== "string" || !Object.hasOwn(OUTPUT_CODES, event) ||
+        !ordinal(attempt, 13) || !count(expected) || !count(observed) ||
+        !(field === null || OUTPUT_FIELDS.includes(field)) ||
+        !(finish === null || ["stop", "length", "tool_calls", "content_filter", "error", "reported", "absent", "end_turn", "stop_sequence"].includes(finish))) throw 0;
+      const stages = OUTPUT_CODES[event as keyof typeof OUTPUT_CODES] as Record<string, readonly string[]>;
+      if (!Object.hasOwn(stages, stage) || !stages[stage]!.includes(code)) throw 0;
+      if ((event === "attemptRejected") !== (attempt !== null)) throw 0;
+      if (event !== "parserRejected" && event !== "parsed" && (expected !== null || observed !== null)) throw 0;
+      if (stage !== "resultDeserialization" && field !== null) throw 0;
+      if (stage === "resultDeserialization") {
+        if (field === null) throw 0;
+        if (["missingKnownField", "duplicateKnownField"].includes(code)) {
+          if (field === "other") throw 0;
+        } else if (code === "invalidEnum" ? field !== "status" : field !== "other") throw 0;
+      }
+      if (event === "parserRejected" || event === "parsed") {
+        if (expected === null || (stage === "resultCount" ? observed === null : observed !== null)) throw 0;
+      }
+      if (code !== "nonterminalStop" && finish !== null) throw 0;
+      if (code === "nonterminalStop" && finish === null) throw 0;
+      const record: AdjudicationOutputRecord = {
+        attempt, call, ...(phased ? { callPhase } : {}), code, event, expected, field, finish, observed, phase, stage, version,
+      };
+      if (JSON.stringify(record) !== raw) throw 0;
+      if (accepted.has(raw)) duplicates = boundedIncrement(duplicates);
+      accepted.add(raw);
+      records.push(record);
+    } catch { malformed = boundedIncrement(malformed); }
+  }
+  return seen === 0 ? undefined : { records, malformed, duplicates, omitted };
+}
+
+interface ScorerResponseMetadata {
+  jsonShape: "object" | "other" | "invalid" | "unobserved";
+  errorLocations: Array<"topLevel" | "choice">;
+  numericErrorCodes: number[];
+  errorCodesOmitted: number;
+  malformedError: boolean;
+  conflictingErrorCodes: boolean;
+}
+
+interface ScorerTransportObservation {
+  transportPhase: "beforeHeaders" | "readingBody" | "bodyComplete";
+  headersReceivedMs: number | null;
+}
+
+interface ScorerResponseDiagnostics extends ScorerResponseMetadata {
+  transport?: ScorerTransportObservation;
+  ordinal: number;
+  phase: ScorerAttempt["phase"];
+  outcome: ScorerAttempt["outcome"];
+  httpStatus: number | null;
+  modelIdentityPresent: boolean;
+  providerIdentityPresent: boolean;
+  exactCost: "unavailable" | "zero" | "positive";
+  accountingIssues: Array<"responseUnavailable" | "usageMissing" | "usageInvalid" | "costUnavailable">;
+}
+
+export function scorerResponseMetadata(text?: string): ScorerResponseMetadata {
+  const result: ScorerResponseMetadata = {
+    jsonShape: "unobserved", errorLocations: [], numericErrorCodes: [], errorCodesOmitted: 0,
+    malformedError: false, conflictingErrorCodes: false,
+  };
+  if (text === undefined) return result;
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return { ...result, jsonShape: "invalid" }; }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { ...result, jsonShape: "other" };
+  }
+  result.jsonShape = "object";
+  const body = value as Record<string, unknown>;
+  const codes = new Set<number>();
+  let finishErrorWithoutCode = false;
+  const observeError = (error: unknown, location: "topLevel" | "choice") => {
+    if (error === undefined || error === null) return;
+    if (!result.errorLocations.includes(location)) result.errorLocations.push(location);
+    const object = typeof error === "object" && !Array.isArray(error)
+      ? error as Record<string, unknown> : undefined;
+    const code = object?.code;
+    const numericCode = typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599;
+    if (numericCode) codes.add(code);
+    if (!numericCode || typeof object?.message !== "string") result.malformedError = true;
+  };
+  observeError(body.error, "topLevel");
+  if (Array.isArray(body.choices)) {
+    for (const choice of body.choices) {
+      if (typeof choice !== "object" || choice === null || Array.isArray(choice)) continue;
+      observeError(choice.error, "choice");
+      if (choice.finish_reason === "error" && (choice.error === undefined || choice.error === null)) {
+        if (!result.errorLocations.includes("choice")) result.errorLocations.push("choice");
+        finishErrorWithoutCode = true;
+      }
+    }
+  }
+  result.numericErrorCodes = [...codes].slice(0, SCORER_DIAGNOSTIC_ERROR_CODE_LIMIT);
+  if (finishErrorWithoutCode && codes.size === 0) result.malformedError = true;
+  result.errorCodesOmitted = Math.max(0, codes.size - result.numericErrorCodes.length);
+  result.conflictingErrorCodes = codes.size > 1;
+  return result;
+}
+
+function scorerResponseDiagnostics(attempt: ScorerAttempt, ordinal: number): ScorerResponseDiagnostics {
+  const metadata = attempt.responseMetadata ?? scorerResponseMetadata();
+  const cost = typeof attempt.costProviderDecimal === "string"
+    ? canonicalProviderCost(attempt.costProviderDecimal) : null;
+  const accountingIssues: ScorerResponseDiagnostics["accountingIssues"] = [];
+  if (attempt.outcome !== "completed") accountingIssues.push("responseUnavailable");
+  else {
+    if (!attempt.usagePresent) accountingIssues.push("usageMissing");
+    else if (!attempt.usageValid) accountingIssues.push("usageInvalid");
+    if (cost === null) accountingIssues.push("costUnavailable");
+  }
+  return {
+    ordinal, phase: attempt.phase, outcome: attempt.outcome, httpStatus: attempt.httpStatus,
+    ...(attempt.transport === undefined ? {} : { transport: attempt.transport }),
+    modelIdentityPresent: attempt.modelIdentityPresent, providerIdentityPresent: attempt.providerIdentityPresent,
+    exactCost: cost === null ? "unavailable" : cost === "0" ? "zero" : "positive",
+    accountingIssues,
+    jsonShape: metadata.jsonShape, errorLocations: metadata.errorLocations,
+    numericErrorCodes: metadata.numericErrorCodes, errorCodesOmitted: metadata.errorCodesOmitted,
+    malformedError: metadata.malformedError, conflictingErrorCodes: metadata.conflictingErrorCodes,
+  };
+}
+
+// Diagnostics observe native results and never participate in qualification.
+// Output contains only fixed codes and counts, including in partial reports.
+export function scorerCaseDiagnostics(input: {
+  child: Pick<BoundedChildResult, "exitCode" | "stderr" | "timedOut">;
+  attempts: readonly ScorerAttempt[];
+  envelope?: {
+    findings: readonly { path: string; title: string }[];
+    modelIncidents?: readonly { phase: string; category: string; recovered: boolean }[];
+  };
+  publicationFailureCodes?: readonly string[];
+  passed: boolean;
+}): ScorerCaseDiagnostics {
+  const signals = new Set<ScorerFailureSignal>();
+  const lines = new Set(input.child.stderr.split(/\r?\n/u));
+  const validationPrefix = "postil: finding adjudication validation failed; preserving all generated findings: ";
+  const validationCodes = [...new Set([...lines]
+    .filter((line) => line.startsWith(validationPrefix))
+    .map((line) => ADJUDICATION_VALIDATION_CODES.get(line.slice(validationPrefix.length))
+      ?? "unknownValidationReason"))].sort();
+  if (lines.has(`${validationPrefix}refuted adjudication must cite candidate-specific contradictory evidence`)) {
+    signals.add("unsupportedRefutation");
+  } else if ([...lines].some((line) => line.startsWith(validationPrefix))) {
+    signals.add("adjudicationValidation");
+  }
+  if (lines.has("postil: finding adjudication unavailable; preserving all generated findings")) {
+    if (input.envelope?.findings.some((finding) =>
+      finding.path === ".postil/provider" && finding.title === "Model provider unavailable"
+    )) {
+      signals.add("adjudicationProvider");
+    } else if (input.envelope?.modelIncidents?.some((incident) =>
+      incident.phase === "scorer" && incident.category === "invalidOutput" && !incident.recovered
+    )) {
+      signals.add("adjudicationInvalidOutput");
+    } else {
+      signals.add("adjudicationUnavailable");
+    }
+  }
+  if (input.child.timedOut) signals.add("childTimeout");
+  if (input.envelope === undefined) signals.add("invalidEnvelope");
+  for (const attempt of input.attempts) {
+    if (attempt.outcome === "timedOut") signals.add("upstreamTimeout");
+    if (attempt.outcome === "failed") signals.add("upstreamFailure");
+    if (attempt.httpStatus !== null && attempt.httpStatus >= 400) signals.add("upstreamHttp");
+  }
+  if (!input.passed && signals.size === 0) signals.add("unknown");
+  const phaseCounts = (phase: ScorerAttempt["phase"]): ScorerPhaseDiagnostics => {
+    const attempts = input.attempts.filter((attempt) => attempt.phase === phase);
+    return {
+      attempts: attempts.length,
+      // Completed means the proxy collected a response, not that it was valid.
+      collectedResponses: attempts.filter((attempt) => attempt.outcome === "completed").length,
+      validUsageAttempts: attempts.filter((attempt) => attempt.usageValid).length,
+      exactCostAttempts: attempts.filter((attempt) => typeof attempt.costProviderDecimal === "string").length,
+      modelIdentityPresentAttempts: attempts.filter((attempt) => attempt.modelIdentityPresent === true).length,
+      providerIdentityPresentAttempts: attempts.filter((attempt) => attempt.providerIdentityPresent === true).length,
+    };
+  };
+  return {
+    adjudicationOutput: adjudicationOutput(input.child.stderr),
+    childExitCode: input.child.exitCode ?? null,
+    requiredUpstreamAttempts: 2,
+    adjudication: phaseCounts("adjudication"),
+    scorer: phaseCounts("scorer"),
+    failureSignals: [...signals],
+    adjudicationValidationCodes: validationCodes.slice(0, ADJUDICATION_VALIDATION_CODE_LIMIT),
+    adjudicationValidationCodesOmitted: Math.max(0, validationCodes.length - ADJUDICATION_VALIDATION_CODE_LIMIT),
+    publicationFailureCodes: ["check-run-state", "review-count", "comment-count", "missing-anchor"]
+      .filter((code) => input.publicationFailureCodes?.includes(code)),
+    responses: input.attempts
+      .map((attempt, index) => ({ attempt, ordinal: attempt.ordinal ?? index + 1 }))
+      .sort((left, right) => left.ordinal - right.ordinal)
+      .slice(0, SCORER_DIAGNOSTIC_RESPONSE_LIMIT)
+      .map(({ attempt, ordinal }) => scorerResponseDiagnostics(attempt, ordinal)),
+    responsesOmitted: Math.max(0, input.attempts.length - SCORER_DIAGNOSTIC_RESPONSE_LIMIT),
+  };
 }
 
 export interface ScorerEvalAggregate {
@@ -165,6 +526,9 @@ export interface ScorerEvalReport {
 }
 
 interface ScorerAttempt {
+  transport?: ScorerTransportObservation;
+  ordinal?: number;
+  responseMetadata?: ScorerResponseMetadata;
   phase: "adjudication" | "scorer";
   outcome: "completed" | "failed" | "timedOut" | "teardownAborted";
   durationMs: number;
@@ -386,11 +750,10 @@ export function scorerEvaluatorDigest(
   return hash.digest("hex");
 }
 
-async function scorerEvalSourceAuthority(): Promise<{
+async function scorerEvalSourceAuthority(repositoryRoot = resolve(import.meta.dir, "..", "..")): Promise<{
   qualificationSourceSha: string;
   evaluatorSha256: string;
 }> {
-  const repositoryRoot = resolve(import.meta.dir, "..", "..");
   const gitOptions = { cwd: repositoryRoot, timeout: 15_000 };
   const [{ stdout: sourceOutput }, { stdout: trackedOutput }] = await Promise.all([
     execFile("git", ["rev-parse", "--verify", "HEAD^{commit}"], gitOptions),
@@ -715,6 +1078,82 @@ function evalCase(
   return { case: c, scenario };
 }
 
+// A single diagnostic is deliberately separate from formal matrix admission.
+// The caller supplies immutable expected identities; no raw child artifact is
+// returned. This function does not select a different model, route or timeout.
+export async function assertScorerDiagnosticCustody(input: {
+  repositoryRoot: string; binary: string; sourceSha: string;
+  evaluatorSha256: string; cliBinarySha256: string;
+}) {
+  const gitOptions = { cwd: input.repositoryRoot, timeout: 15_000 };
+  const { stdout: status } = await execFile("git", ["status", "--porcelain=v1", "--untracked-files=all"], gitOptions);
+  assertCleanScorerEvaluatorStatus(status);
+  const authority = await scorerEvalSourceAuthority(input.repositoryRoot);
+  const source = await resolveQualificationSourceAuthority(input.repositoryRoot);
+  const runtime = await assertEvaluatorRuntime(input.repositoryRoot);
+  const binaryHash = await sha256File(input.binary);
+  if (source.sourceSha !== input.sourceSha || authority.qualificationSourceSha !== input.sourceSha ||
+    authority.evaluatorSha256 !== input.evaluatorSha256 || binaryHash !== input.cliBinarySha256) {
+    throw new Error("diagnostic custody identity mismatch");
+  }
+  const metadata = await resolveBinaryQualificationMetadata(input.binary);
+  for (const [actual, expected] of [
+    [metadata.modelDefaultsSha256, source.configHash],
+    [metadata.reviewContractSha256, source.reviewContractHash],
+    [metadata.fixtureSetSha256, source.fixtureHash],
+    [metadata.evaluatorContractSha256, source.evaluatorContractHash],
+    [metadata.evaluatorRuntimeIdentity, runtime],
+    [metadata.defaultApiBase, normalizeApiBase(DEFAULT_API_BASE)],
+    [metadata.defaultApiFormat, "openai-compatible"],
+  ]) {
+    if (actual !== expected) throw new Error("diagnostic binary contract mismatch");
+  }
+  return { ...authority, ...source, cliBinarySha256: binaryHash, evaluatorRuntimeIdentity: runtime };
+}
+
+export async function runScorerDiagnostic(input: {
+  binary: string; sourceSha: string; evaluatorSha256: string;
+  cliBinarySha256: string; keyName: string;
+}) {
+  const custodyInput = { ...input, repositoryRoot: resolve(import.meta.dir, "..", "..") };
+  const custody = await assertScorerDiagnosticCustody(custodyInput);
+  const embedded = await loadEmbeddedScorerDefaults();
+  if (!embedded.enabled || embedded.qualification_candidates.length !== 1) {
+    throw new Error("diagnostic requires the unchanged single embedded scorer candidate");
+  }
+  const model = embedded.qualification_candidates[0]!;
+  const c = selectEvalCases(fixtureInputs.map((value) => benchmarkCase.parse(value)))
+    .find((value) => value.case.id === "clean-comment-only" && value.scenario === "falseFinding")?.case;
+  if (!c || !FALSE_FINDING_CASES.includes(c.id)) throw new Error("diagnostic public fixture is unavailable");
+  if (!process.env[input.keyName]) throw new Error("diagnostic credential is unavailable");
+  const provider = "Azure";
+  const route = "azure/us";
+  const apiBase = normalizeApiBase(DEFAULT_API_BASE);
+  const pricing = await fetchQualificationPricing(apiBase, "openai-compatible",
+    scorerQualificationModels([model]), provider, scorerQualificationRequiredParameters([model], provider), route);
+  assertQualificationPreflight([model], 1, pricing);
+  const providerContract = providerContractEvidence(provider, route, pricing, [GENERATOR_MODEL], [model]);
+  // mkdtemp owns this root. runScorerEvalCase may remove only its derived child.
+  const root = await mkdtemp(join(tmpdir(), "postil-scorer-diagnostic-"));
+  try {
+    const result = await runScorerEvalCase(c, "falseFinding", model, 1, input.binary, root,
+      apiBase, input.keyName, pricing.get(model) ?? null, SCORER_CASE_EXEC_TIMEOUT_MS,
+      provider, pricing.get(GENERATOR_MODEL) ?? null, route);
+    await assertScorerDiagnosticCustody(custodyInput);
+    return {
+      version: 1 as const, diagnosticOnly: true as const, matrixComplete: false as const,
+      custody, providerContract, providerContractSha256: providerContractSha256(providerContract),
+      fixture: c.id, scenario: "falseFinding" as const, repeat: 1 as const,
+      upstreamTimeoutMs: SCORER_PROXY_UPSTREAM_TIMEOUT_MS, childTimeoutMs: SCORER_CASE_EXEC_TIMEOUT_MS,
+      envelopeProduced: result.envelopeProduced, findingPublished: result.findingPublished,
+      gateFailing: result.gateFailing, scorerConfidence: result.scorerConfidence,
+      publicationValid: result.publicationValid, diagnostics: result.diagnostics,
+    };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 export async function runScorerEvalCase(
   c: BenchmarkCase,
   scenario: Scenario,
@@ -895,6 +1334,7 @@ export async function runScorerEvalCase(
         caseTimedOut,
       ),
       ...telemetry,
+      diagnostics: scorerCaseDiagnostics({ child, attempts: proxy.attempts, passed: false }),
     };
   }
   const parsed = parsedEnvelope.data;
@@ -1057,6 +1497,9 @@ export async function runScorerEvalCase(
     publicationValid,
     ...telemetry,
     costProviderDecimal,
+    diagnostics: scorerCaseDiagnostics({
+      child, attempts: proxy.attempts, envelope: parsed, publicationFailureCodes, passed,
+    }),
   };
 }
 
@@ -1591,6 +2034,8 @@ export async function startScorerProxy(
     returnedBatchIds: number[];
   }> = [];
   const upstreamControllers = new Set<AbortController>();
+  let upstreamOrdinal = 0;
+  let admissionTimedOut = false;
   let closing = false;
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     if (req.method !== "POST" || req.url !== "/chat/completions") {
@@ -1735,7 +2180,9 @@ export async function startScorerProxy(
       ) {
         const finding = containsTarget
           ? falseFinding(c)
-          : falseFindingFromSourceRequest(user);
+          : falseFindingFromSourceRequest(
+              user, parseUnifiedDiffFiles(c.diff),
+            );
         if (finding !== null) {
           output = {
             summary: `${scenario} scorer calibration case for ${c.id}.`,
@@ -1757,14 +2204,25 @@ export async function startScorerProxy(
       return;
     }
 
+    if (admissionTimedOut) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "qualification admission already failed after an upstream timeout" }));
+      return;
+    }
+    const ordinal = ++upstreamOrdinal;
     const controller = new AbortController();
     upstreamControllers.add(controller);
     let deadlineExceeded = false;
     const timeout = setTimeout(() => {
       deadlineExceeded = true;
+      admissionTimedOut = true;
       controller.abort();
     }, upstreamTimeoutMs);
     const startedAt = performance.now();
+    const transport: ScorerTransportObservation = {
+      transportPhase: "beforeHeaders", headersReceivedMs: null,
+    };
+    let observedHttpStatus: number | null = null;
     try {
       const upstream = await fetch(`${apiBase.replace(/\/$/, "")}/chat/completions`, {
         method: "POST",
@@ -1777,7 +2235,11 @@ export async function startScorerProxy(
         body: bodyText,
         signal: controller.signal,
       });
+      observedHttpStatus = upstream.status;
+      transport.headersReceivedMs = Math.max(0, Math.round(performance.now() - startedAt));
+      transport.transportPhase = "readingBody";
       const text = await upstream.text();
+      transport.transportPhase = "bodyComplete";
       const response = safeJson(text) as {
         model?: unknown;
         provider?: unknown;
@@ -1786,6 +2248,8 @@ export async function startScorerProxy(
       } | undefined;
       const usageValid = isValidUsage(response?.usage);
       attempts.push({
+        ordinal,
+        transport,
         phase: isAdjudication ? "adjudication" : "scorer",
         outcome: "completed",
         durationMs: performance.now() - startedAt,
@@ -1802,11 +2266,14 @@ export async function startScorerProxy(
         providerIdentityPresent: typeof response?.provider === "string" && response.provider.length > 0,
         usagePresent: typeof response?.usage === "object" && response.usage !== null,
         errorPresent: response?.error !== undefined,
+        responseMetadata: scorerResponseMetadata(text),
       });
       res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") ?? "application/json" });
       res.end(text);
     } catch {
       attempts.push({
+        ordinal,
+        transport,
         phase: isAdjudication ? "adjudication" : "scorer",
         outcome: closing ? "teardownAborted" : deadlineExceeded ? "timedOut" : "failed",
         durationMs: performance.now() - startedAt,
@@ -1815,7 +2282,7 @@ export async function startScorerProxy(
         costUsd: null,
         costProviderDecimal: null,
         usageValid: false,
-        httpStatus: null,
+        httpStatus: observedHttpStatus,
         modelIdentityPresent: false,
         providerIdentityPresent: false,
         usagePresent: false,
@@ -2137,11 +2604,30 @@ export function falseFinding(c: BenchmarkCase) {
   return falseFindingAt(path, line, evidence);
 }
 
-export function falseFindingFromSourceRequest(request: string) {
-  const coordinate = reviewPromptFirstAddedCoordinate(request);
-  return coordinate === null
-    ? null
-    : falseFindingAt(coordinate.path, coordinate.line, coordinate.evidence);
+export function falseFindingFromSourceRequest(
+  request: string,
+  sourceFiles: ReturnType<typeof parseUnifiedDiffFiles>,
+) {
+  const evidence = reviewEvidenceFromPrompt(request);
+  if (evidence === undefined) return null;
+  const framing = request.slice(0, request.length - evidence.length);
+  let header: string | undefined;
+  for (const row of evidence.split("\n")) {
+    if (row.startsWith("### ")) {
+      header = row;
+      continue;
+    }
+    if (header === undefined || !/^\s*\d+ \+ /u.test(row)) continue;
+    const coordinate = reviewPromptFirstAddedCoordinate(`${framing}${header}\n${row}`);
+    if (coordinate === null) continue;
+    const changedFile = sourceFiles.find((file) => file.path === coordinate.path);
+    if (
+      !changedFile?.addedLines.includes(coordinate.line) ||
+      changedFile.after.split("\n")[coordinate.line - 1] !== coordinate.evidence
+    ) continue;
+    return falseFindingAt(coordinate.path, coordinate.line, coordinate.evidence);
+  }
+  return null;
 }
 
 function falseFindingAt(path: string, line: number, evidence: string) {
@@ -2291,7 +2777,9 @@ export function aggregate(
       }
     }
   }
-  const pricingKnown = costs.length === cases.length && cases.length > 0;
+  const pricingKnown = costs.length === cases.length && cases.length > 0 &&
+    cases.every((item) => item.usageAccountingComplete === true &&
+      typeof item.costProviderDecimal === "string");
   if (!pricingKnown) admissionFailures.push("pricing missing for one or more cases");
   if (structuralPass && p50DurationMs > SCORER_MAX_P50_MS) {
     admissionFailures.push(`p50 latency ${p50DurationMs.toFixed(0)}ms exceeds ${SCORER_MAX_P50_MS}ms`);
@@ -2359,6 +2847,7 @@ export function formatReport(report: ScorerEvalReport): string {
   const exactCosts = report.cases.map((item) => item.costProviderDecimal);
   if (
     exactCosts.length > 0 &&
+    report.cases.every((item) => item.usageAccountingComplete === true) &&
     exactCosts.every((cost): cost is string => typeof cost === "string")
   ) {
     lines.push(

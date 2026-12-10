@@ -2764,7 +2764,7 @@ scorer = { enabled = true, default_model = "provider/scorer", reasoning_effort =
         let readme = include_str!("../README.md");
         assert!(readme.contains("docs/model-providers.md"));
         let provider_guide = include_str!("../docs/model-providers.md");
-        assert!(provider_guide.contains("openai/gpt-5.6-luna"));
+        assert!(provider_guide.contains("openai/gpt-6-luna"));
         assert!(provider_guide.contains("postil models"));
         assert!(provider_guide.contains("reasoning.effort"));
         assert!(provider_guide.contains("`minimal`"));
@@ -3975,15 +3975,15 @@ scorer = { enabled = true, default_model = "provider/scorer", reasoning_effort =
     #[test]
     fn hosted_candidate_matches_the_qualification_profile() {
         let defaults = model_defaults();
-        assert_eq!(defaults.default_model, "openai/gpt-5.6-luna");
+        assert_eq!(defaults.default_model, "openai/gpt-6-luna");
         assert!(defaults.cascade.is_empty());
         assert!(defaults.scorer_enabled);
-        assert_eq!(defaults.scorer_model, "openai/gpt-5.6-luna");
+        assert_eq!(defaults.scorer_model, "openai/gpt-6-luna");
         assert_eq!(defaults.scorer_reasoning_effort, ReasoningEffort::Low);
         assert!(defaults.scorer_fallback.is_empty());
         assert_eq!(
             defaults.scorer_qualification_candidates,
-            vec!["openai/gpt-5.6-luna"]
+            vec!["openai/gpt-6-luna"]
         );
     }
 
@@ -4008,14 +4008,38 @@ scorer = { enabled = true, default_model = "provider/scorer", reasoning_effort =
             Some(profile.clone())
         );
         assert_eq!(profile.upstream_provider_identity, "Azure");
+        let calibration: serde_json::Value =
+            serde_json::from_str(include_str!("../bench/baseline-us.json")).unwrap();
+        assert_eq!(
+            calibration["profiles"]["openai/gpt-5.6-luna"]["populated"],
+            true
+        );
+        assert_eq!(
+            calibration["profiles"]["openai/gpt-5.6-luna"]["upstreamProviderIdentity"],
+            "Azure"
+        );
+        assert_eq!(
+            calibration["profiles"]["openai/gpt-5.6-luna"]["calibration"]["reportCount"],
+            10
+        );
+        let calibration_source =
+            calibration["profiles"]["openai/gpt-5.6-luna"]["calibration"]["sourceSha"]
+                .as_str()
+                .unwrap();
+        assert!(matches!(calibration_source.len(), 40 | 64));
+        assert!(
+            calibration_source
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
         assert_eq!(profile.upstream_provider_route, "azure/eu");
-        assert_eq!(profile.generator_chain, vec!["openai/gpt-5.6-luna"]);
-        assert_eq!(profile.scorer_chain, vec!["openai/gpt-5.6-luna"]);
+        assert_eq!(profile.generator_chain, vec!["openai/gpt-6-luna"]);
+        assert_eq!(profile.scorer_chain, vec!["openai/gpt-6-luna"]);
         assert_eq!(
             profile.provider_generation_models,
             std::collections::BTreeMap::from([(
-                "openai/gpt-5.6-luna".to_string(),
-                "openai/gpt-5.6-luna-20260709".to_string(),
+                "openai/gpt-6-luna".to_string(),
+                "openai/gpt-6-luna-20260922".to_string(),
             )])
         );
         let drifted = Config {
@@ -4027,7 +4051,7 @@ scorer = { enabled = true, default_model = "provider/scorer", reasoning_effort =
         assert_eq!(
             profile.model_price_bounds,
             vec![ModelPriceBound {
-                model: "openai/gpt-5.6-luna".to_string(),
+                model: "openai/gpt-6-luna".to_string(),
                 input_micros_per_million_tokens: 220_000,
                 output_micros_per_million_tokens: 1_320_000,
             }]
@@ -4054,6 +4078,18 @@ scorer = { enabled = true, default_model = "provider/scorer", reasoning_effort =
             assert!(provisional_hosted_profile_for_config(&altered).is_none());
             assert!(altered.require_model_for(true, true).is_err());
         }
+    }
+
+    #[test]
+    fn us_calibration_profile_has_its_own_provider_route() {
+        let calibration_profile =
+            parse_provisional_hosted_profile(include_str!("../provisional-models-us.json"))
+                .unwrap();
+        let embedded_profile = provisional_hosted_profile();
+
+        assert_eq!(calibration_profile.upstream_provider_identity, "Azure");
+        assert_eq!(calibration_profile.upstream_provider_route, "azure/us");
+        assert_eq!(embedded_profile.upstream_provider_route, "azure/eu");
     }
 
     #[test]
@@ -4167,7 +4203,7 @@ scorer = { enabled = true, default_model = "provider/scorer", reasoning_effort =
     fn provisional_hosted_profile_rejects_logical_provider_generation_aliases() {
         let mut profile: serde_json::Value = serde_json::from_str(PROVISIONAL_MODELS_JSON).unwrap();
         profile["providerGenerationModels"] = serde_json::json!({
-            "openai/gpt-5.6-luna": "openai/gpt-5.6-luna"
+            "openai/gpt-6-luna": "openai/gpt-6-luna"
         });
         assert!(
             parse_provisional_hosted_profile(&profile.to_string())

@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { execFile as execFileCallback } from "node:child_process";
+import { createHash } from "node:crypto";
+import { promisify } from "node:util";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,13 +15,19 @@ import {
   parseUnifiedDiffFiles,
 } from "./harness";
 import {
+  ADJUDICATION_OUTPUT_PREFIX,
+  adjudicationOutput,
+  assertScorerDiagnosticCustody,
+  runScorerDiagnostic,
   canonicalProviderCost,
   FALSE_FINDING_CASES,
   GENERATOR_MODEL,
   SCORER_CASE_EXEC_TIMEOUT_MS,
   SCORER_CASE_HARNESS_ALLOWANCE_MS,
   SCORER_MAX_CASE_MS,
+  SCORER_PROXY_UPSTREAM_TIMEOUT_MS,
   SCORER_REASON_SCHEMA_PATTERN,
+  SCORER_DIAGNOSTIC_RESPONSE_LIMIT,
   TRUE_FINDING_CASES,
   aggregate,
   assertCleanScorerEvaluatorStatus,
@@ -46,6 +55,8 @@ import {
   reviewCoverageFailure,
   safeSegment,
   scorerCasePasses,
+  scorerCaseDiagnostics,
+  scorerResponseMetadata,
   scorerCostProviderDecimal,
   scorerEvalRootDir,
   scorerEvaluatorDigest,
@@ -367,6 +378,8 @@ function genericOpenAiCompatibleRequest(
   };
 }
 
+const ADJUDICATION_CORRECTION_SUFFIX = "\n\nReturn the complete adjudication JSON array for the original candidate IDs. Correct the rejected output using only the supplied evidence. A refutation needs candidate-specific contradictory evidence, not its own citation or unsupported prose. A context-anchored confirmation needs an exact causal change reference. Preserve all structural, scope and publication rules. Never invent evidence or references, silently drop a candidate, or fabricate a verdict.";
+
 function adjudicationResponse(body: string): string | null {
   let request: {
     messages?: Array<{ role?: string; content?: string }>;
@@ -381,7 +394,9 @@ function adjudicationResponse(body: string): string | null {
   ) ?? false;
   if (!isAdjudication) return null;
   const user = request.messages?.findLast((message) => message.role === "user")?.content ?? "{}";
-  const payload = JSON.parse(user) as {
+  const originalUser = user.endsWith(ADJUDICATION_CORRECTION_SUFFIX)
+    ? user.slice(0, -ADJUDICATION_CORRECTION_SUFFIX.length) : user;
+  const payload = JSON.parse(originalUser) as {
     candidates?: Array<{
       candidateId?: string;
       title?: string;
@@ -416,8 +431,8 @@ describe("parseModels", () => {
   test("uses the embedded Luna scorer qualification candidate", async () => {
     const defaults = await loadEmbeddedScorerDefaults();
     expect(defaults.enabled).toBe(true);
-    expect(defaults.qualification_candidates).toEqual(["openai/gpt-5.6-luna"]);
-    expect(parseModels(undefined, defaults.qualification_candidates)).toEqual(["openai/gpt-5.6-luna"]);
+    expect(defaults.qualification_candidates).toEqual(["openai/gpt-6-luna"]);
+    expect(parseModels(undefined, defaults.qualification_candidates)).toEqual(["openai/gpt-6-luna"]);
   });
 });
 
@@ -427,6 +442,294 @@ describe("parseRepeatCount", () => {
     expect(parseRepeatCount("3")).toBe(3);
     expect(() => parseRepeatCount("0")).toThrow("1..10");
     expect(() => parseRepeatCount("11")).toThrow("1..10");
+  });
+});
+
+describe("scorer case diagnostics", () => {
+  const accountedAttempt: Parameters<typeof scorerCaseDiagnostics>[0]["attempts"][number] = {
+    phase: "adjudication", outcome: "completed", durationMs: 100,
+    promptTokens: 1125, completionTokens: 396, costUsd: 0.000548064,
+    costProviderDecimal: "0.000548064", usageValid: true, httpStatus: 200,
+    modelIdentityPresent: true, providerIdentityPresent: true, usagePresent: true,
+    errorPresent: false,
+  };
+  const semanticFailure = "postil: finding adjudication validation failed; preserving all generated findings: refuted adjudication must cite candidate-specific contradictory evidence";
+  const unavailable = "postil: finding adjudication unavailable; preserving all generated findings";
+  const diagnosticInput = {
+    child: { exitCode: 1, stderr: `${semanticFailure}\n`, timedOut: false },
+    attempts: [accountedAttempt], envelope: { findings: [] }, passed: false,
+  };
+
+  const validationPrefix = "postil: finding adjudication validation failed; preserving all generated findings: ";
+  const validationCases = [
+    ["causal change is not exact changed-source evidence", "causalChangeNotExact"],
+    ["causal diff reference is not exact visible source evidence", "causalDiffRowNotVisible"],
+    ["causal change source evidence is ambiguous without an exact position", "causalPositionAmbiguous"],
+    ["refuted adjudication must cite candidate-specific contradictory evidence", "refutationUnsupported"],
+    ["publication anchor has no verified source role", "anchorSourceRoleMissing"],
+    ["added anchor evidence is not an exact source slice", "addedAnchorEvidenceNotExact"],
+    ["scope evidence has an incomplete diff hunk", "incompleteScopeHunk"],
+    ["scope assessment requires a bounded reason", "scopeReasonInvalid"],
+    ["context-anchored confirmation requires a causal change reference", "causalChangeMissing"],
+    ["adjudication returned an unknown candidate identity", "unknownCandidateIdentity"],
+    ["adjudication returned a duplicate candidate identity", "duplicateCandidateIdentity"],
+  ] as const;
+
+  test("maps only complete static validation lines and preserves existing failure signals", () => {
+    for (const [message, code] of validationCases) {
+      for (const ending of ["\n", "\r\n"]) {
+        const diagnostics = scorerCaseDiagnostics({ ...diagnosticInput,
+          child: { ...diagnosticInput.child, stderr: `${validationPrefix}${message}${ending}` },
+        });
+        expect(diagnostics.adjudicationValidationCodes).toEqual([code]);
+        expect(diagnostics.adjudicationValidationCodesOmitted).toBe(0);
+        expect(diagnostics.failureSignals).toEqual([
+          code === "refutationUnsupported" ? "unsupportedRefutation" : "adjudicationValidation",
+        ]);
+      }
+    }
+  });
+
+  test("redacts unknown, suffixed, embedded and control-modified validation text", () => {
+    const marker = crypto.randomUUID();
+    const known = validationCases[0][0];
+    for (const message of ["", marker, `${known} ${marker}`, `${known}: ${marker}`, ` ${known}`, `${known}\r`, `\u001b[31m${known}`, `${known}\0${marker}`]) {
+      const diagnostics = scorerCaseDiagnostics({ ...diagnosticInput,
+        child: { ...diagnosticInput.child, stderr: `${validationPrefix}${message}` },
+      });
+      expect(diagnostics.adjudicationValidationCodes).toEqual(["unknownValidationReason"]);
+      expect(JSON.stringify(diagnostics)).not.toContain(marker);
+      expect(JSON.stringify(diagnostics)).not.toContain(known);
+    }
+    for (const line of [marker, `prefix ${validationPrefix}${known}`, `\u001b[31m${validationPrefix}${known}`, known, ""]) {
+      const diagnostics = scorerCaseDiagnostics({ ...diagnosticInput,
+        child: { ...diagnosticInput.child, stderr: line },
+      });
+      expect(diagnostics.adjudicationValidationCodes).toEqual([]);
+      expect(diagnostics.adjudicationValidationCodesOmitted).toBe(0);
+      expect(JSON.stringify(diagnostics)).not.toContain(marker);
+    }
+  });
+
+  test("deduplicates and bounds validation codes independently of stderr order", () => {
+    const lines = validationCases.map(([message]) => `${validationPrefix}${message}`);
+    lines.push(`${validationPrefix}${crypto.randomUUID()}`);
+    const expected = [...validationCases.map(([, code]) => code), "unknownValidationReason"].sort();
+    const build = (stderr: string) => scorerCaseDiagnostics({ ...diagnosticInput,
+      child: { ...diagnosticInput.child, stderr },
+    });
+    const first = build(lines.join("\n"));
+    const reversed = build([...lines, ...lines].reverse().join("\r\n"));
+    expect(first.adjudicationValidationCodes).toEqual(expected.slice(0, 8));
+    expect(first.adjudicationValidationCodesOmitted).toBe(expected.length - 8);
+    expect(reversed.adjudicationValidationCodes).toEqual(first.adjudicationValidationCodes);
+    expect(reversed.adjudicationValidationCodesOmitted).toBe(first.adjudicationValidationCodesOmitted);
+    const original = result({ usageAccountingComplete: true, usageValid: false, upstreamRequests: 1, passed: false });
+    const observed = { ...original, diagnostics: first };
+    expect(aggregate(original.model, [observed], 1)).toEqual(aggregate(original.model, [original], 1));
+    expect(isAdmissionFatalStructuralResult(observed, original.model)).toBe(isAdmissionFatalStructuralResult(original, original.model));
+  });
+
+  test("retains error then recovery in dispatch order without changing qualification", () => {
+    const failed = {
+      ...accountedAttempt, ordinal: 1, usagePresent: false, usageValid: false,
+      costProviderDecimal: null, modelIdentityPresent: false, providerIdentityPresent: false,
+      responseMetadata: scorerResponseMetadata(JSON.stringify({ error: { code: 503, message: crypto.randomUUID() } })),
+    };
+    const recovered = { ...accountedAttempt, ordinal: 2, responseMetadata: scorerResponseMetadata("{}") };
+    const diagnostics = scorerCaseDiagnostics({ ...diagnosticInput, attempts: [recovered, failed] });
+    expect(diagnostics.responses.map((item) => item.ordinal)).toEqual([1, 2]);
+    expect(diagnostics.responses[0]).toMatchObject({
+      phase: "adjudication", httpStatus: 200, outcome: "completed", numericErrorCodes: [503],
+      errorLocations: ["topLevel"], exactCost: "unavailable",
+      accountingIssues: ["usageMissing", "costUnavailable"],
+    });
+    expect(diagnostics.responses[1]).toMatchObject({ exactCost: "positive", accountingIssues: [] });
+    const original = result({ upstreamRequests: 4, usageAccountingComplete: false, usageValid: false, passed: false });
+    const observed = { ...original, diagnostics };
+    expect(aggregate(original.model, [observed], 1)).toEqual(aggregate(original.model, [original], 1));
+    expect(isAdmissionFatalStructuralResult(observed, original.model)).toBe(true);
+  });
+
+  test("distinguishes explicit zero cost, missing cost, invalid usage and absent responses", () => {
+    const diagnostics = scorerCaseDiagnostics({ ...diagnosticInput, attempts: [
+      { ...accountedAttempt, costProviderDecimal: "0", promptTokens: 0, completionTokens: 0, usageValid: false },
+      { ...accountedAttempt, costProviderDecimal: null },
+      { ...accountedAttempt, costProviderDecimal: "not-a-cost" },
+      { ...accountedAttempt, outcome: "timedOut", httpStatus: null, costProviderDecimal: null, usagePresent: false },
+    ] });
+    expect(diagnostics.responses.map(({ exactCost, accountingIssues }) => ({ exactCost, accountingIssues }))).toEqual([
+      { exactCost: "zero", accountingIssues: ["usageInvalid"] },
+      { exactCost: "unavailable", accountingIssues: ["costUnavailable"] },
+      { exactCost: "unavailable", accountingIssues: ["costUnavailable"] },
+      { exactCost: "unavailable", accountingIssues: ["responseUnavailable"] },
+    ]);
+    expect(diagnostics.responses[3]?.httpStatus).toBeNull();
+  });
+
+  test("projects partial choice errors, conflicts, malformed codes and null absence safely", () => {
+    const privateValue = crypto.randomUUID();
+    const partial = scorerResponseMetadata(JSON.stringify({
+      error: { code: 429, message: privateValue },
+      choices: [
+        { message: { content: privateValue } },
+        { error: { code: 503, message: privateValue }, finish_reason: "error" },
+        { error: { code: "503", message: privateValue } },
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 2, cost: 0.000003 },
+      [privateValue]: privateValue,
+    }));
+    expect(partial).toMatchObject({ jsonShape: "object", errorLocations: ["topLevel", "choice"],
+      numericErrorCodes: [429, 503], malformedError: true, conflictingErrorCodes: true });
+    expect(JSON.stringify(partial)).not.toContain(privateValue);
+    expect(scorerResponseMetadata('{"error":null,"choices":[{"error":null}]}')).toMatchObject({
+      errorLocations: [], numericErrorCodes: [], malformedError: false, conflictingErrorCodes: false,
+    });
+    expect(scorerResponseMetadata('{"choices":[{"finish_reason":"error"}]}')).toMatchObject({
+      errorLocations: ["choice"], numericErrorCodes: [], malformedError: true,
+    });
+    expect(scorerResponseMetadata(JSON.stringify({ error: { code: 503, message: privateValue },
+      choices: [{ finish_reason: "error" }] }))).toMatchObject({
+      numericErrorCodes: [503], malformedError: false,
+    });
+    for (const error of [false, [], { code: 503 }, { code: 200, message: privateValue }]) {
+      expect(scorerResponseMetadata(JSON.stringify({ error })).malformedError).toBe(true);
+    }
+    expect(scorerResponseMetadata("{").jsonShape).toBe("invalid");
+    expect(scorerResponseMetadata("null").jsonShape).toBe("other");
+    expect(scorerResponseMetadata().jsonShape).toBe("unobserved");
+  });
+
+  test("bounds retained responses and error codes with explicit omitted counts", () => {
+    const metadata = scorerResponseMetadata(JSON.stringify({ choices: Array.from({ length: 200 }, (_, n) => ({
+      error: { code: 400 + n, message: crypto.randomUUID() },
+    })) }));
+    expect(metadata.numericErrorCodes).toEqual([400, 401, 402, 403, 404, 405, 406, 407]);
+    expect(metadata.errorCodesOmitted).toBe(192);
+    expect(metadata.conflictingErrorCodes).toBe(true);
+    const diagnostics = scorerCaseDiagnostics({ ...diagnosticInput,
+      attempts: Array.from({ length: SCORER_DIAGNOSTIC_RESPONSE_LIMIT + 3 }, (_, index) => ({
+        ...accountedAttempt, ordinal: index + 1, responseMetadata: metadata,
+      })).reverse(),
+    });
+    expect(diagnostics.responses).toHaveLength(SCORER_DIAGNOSTIC_RESPONSE_LIMIT);
+    expect(diagnostics.responses[0]?.ordinal).toBe(1);
+    expect(diagnostics.responses.at(-1)?.ordinal).toBe(SCORER_DIAGNOSTIC_RESPONSE_LIMIT);
+    expect(diagnostics.responsesOmitted).toBe(3);
+    expect(diagnostics.adjudication.attempts).toBe(SCORER_DIAGNOSTIC_RESPONSE_LIMIT + 3);
+  });
+
+  test("counts only present string costs at an untyped input boundary", () => {
+    const missingCost: typeof accountedAttempt = JSON.parse(JSON.stringify({
+      ...accountedAttempt, costProviderDecimal: undefined,
+    }));
+    expect(missingCost.costProviderDecimal).toBeUndefined();
+    for (const phase of ["adjudication", "scorer"] as const) {
+      const diagnostics = scorerCaseDiagnostics({
+        ...diagnosticInput,
+        attempts: [
+          accountedAttempt,
+          { ...accountedAttempt, costProviderDecimal: "0" },
+          { ...accountedAttempt, costProviderDecimal: null },
+          missingCost,
+        ].map((attempt) => ({ ...attempt, phase })),
+      });
+      expect(diagnostics[phase]).toEqual({
+        attempts: 4, collectedResponses: 4, validUsageAttempts: 4, exactCostAttempts: 2,
+        modelIdentityPresentAttempts: 4, providerIdentityPresentAttempts: 4,
+      });
+    }
+  });
+
+  test("identifies the captured unsupported refutation without treating its accounted call as qualification", () => {
+    const diagnostics = scorerCaseDiagnostics(diagnosticInput);
+    expect(diagnostics.failureSignals).toEqual(["unsupportedRefutation"]);
+    expect(diagnostics.requiredUpstreamAttempts).toBe(2);
+    expect(diagnostics.adjudication).toEqual({
+      attempts: 1, collectedResponses: 1, validUsageAttempts: 1, exactCostAttempts: 1,
+      modelIdentityPresentAttempts: 1, providerIdentityPresentAttempts: 1,
+    });
+    expect(diagnostics.scorer.attempts).toBe(0);
+    const original = result({
+      id: "clean-comment-only", repeat: 2, scenario: "falseFinding",
+      scorerModel: null, scorerConfidence: null, scorerKind: null,
+      upstreamRequests: 1, usageAccountingComplete: true, usageValid: false,
+      reasonContractValid: false, publicationValid: false, passed: false,
+    });
+    const observed = { ...original, diagnostics };
+    const { diagnostics: _diagnostics, ...priorFields } = observed;
+    expect(priorFields).toEqual(original);
+    expect(isAdmissionFatalStructuralResult(observed, original.model)).toBe(true);
+    expect(aggregate(original.model, [observed], 3)).toEqual(aggregate(original.model, [original], 3));
+    expect(aggregate(original.model, [observed], 3).passed).toBe(false);
+  });
+
+  test("separates native invalid-output and provider failures from unclassified unavailability", () => {
+    const input = { ...diagnosticInput, child: { ...diagnosticInput.child, stderr: unavailable } };
+    expect(scorerCaseDiagnostics({ ...input, envelope: {
+      findings: [], modelIncidents: [{ phase: "scorer", category: "invalidOutput", recovered: false }],
+    } }).failureSignals).toEqual(["adjudicationInvalidOutput"]);
+    expect(scorerCaseDiagnostics({ ...input, envelope: {
+      findings: [{ path: ".postil/provider", title: "Model provider unavailable" }],
+    } }).failureSignals).toEqual(["adjudicationProvider"]);
+    expect(scorerCaseDiagnostics(input).failureSignals).toEqual(["adjudicationUnavailable"]);
+  });
+
+  test("retains timeout and invalid-envelope observations without conflating response collection with success", () => {
+    const diagnostics = scorerCaseDiagnostics({
+      ...diagnosticInput, envelope: undefined,
+      child: { exitCode: undefined, timedOut: true, stderr: "" },
+      attempts: [
+        { ...accountedAttempt, outcome: "timedOut", usageValid: false, costProviderDecimal: null, httpStatus: null },
+        { ...accountedAttempt, phase: "scorer", httpStatus: 503, errorPresent: true },
+      ],
+    });
+    expect(diagnostics.childExitCode).toBeNull();
+    expect(diagnostics.failureSignals).toEqual(["childTimeout", "invalidEnvelope", "upstreamTimeout", "upstreamHttp"]);
+    expect(diagnostics.adjudication.validUsageAttempts).toBe(0);
+    expect(diagnostics.adjudication.exactCostAttempts).toBe(0);
+    expect(diagnostics.scorer.collectedResponses).toBe(1);
+    expect(scorerCaseDiagnostics({
+      ...diagnosticInput, child: { exitCode: 0, timedOut: false, stderr: "" },
+      attempts: [{ ...accountedAttempt, errorPresent: true }], passed: true,
+    }).failureSignals).toEqual([]);
+  });
+
+  test("counts proxy failures without assuming a transport cause", () => {
+    const diagnostics = scorerCaseDiagnostics({
+      ...diagnosticInput, child: { ...diagnosticInput.child, stderr: "" },
+      attempts: [{
+        ...accountedAttempt, outcome: "failed", durationMs: 0,
+        promptTokens: 0, completionTokens: 0, costUsd: null, costProviderDecimal: null,
+        usageValid: false, httpStatus: null, modelIdentityPresent: false,
+        providerIdentityPresent: false, usagePresent: false, errorPresent: false,
+      }],
+    });
+    expect(diagnostics.failureSignals).toEqual(["upstreamFailure"]);
+    expect(diagnostics.adjudication).toEqual({
+      attempts: 1, collectedResponses: 0, validUsageAttempts: 0, exactCostAttempts: 0,
+      modelIdentityPresentAttempts: 0, providerIdentityPresentAttempts: 0,
+    });
+    expect(diagnostics.scorer.attempts).toBe(0);
+  });
+
+  test("emits bounded deduplicated codes without copying arbitrary messages or payload properties", () => {
+    const marker = "credential=PRIVATE_MARKER Authorization: Bearer PRIVATE_MARKER";
+    const diagnostics = scorerCaseDiagnostics({
+      ...diagnosticInput,
+      child: { ...diagnosticInput.child, stderr: `${semanticFailure} ${marker}\n${marker}\n`.repeat(1000) },
+      publicationFailureCodes: ["check-run-state", "check-run-state", marker],
+    });
+    expect(diagnostics.failureSignals).toEqual(["adjudicationValidation"]);
+    expect(diagnostics.publicationFailureCodes).toEqual(["check-run-state"]);
+    expect(JSON.stringify(diagnostics)).not.toContain("PRIVATE_MARKER");
+    expect(JSON.stringify(diagnostics).length).toBeLessThan(1024);
+    expect(scorerCaseDiagnostics({ ...diagnosticInput,
+      child: { ...diagnosticInput.child, stderr: marker },
+    }).failureSignals).toEqual(["unknown"]);
+    expect(scorerCaseDiagnostics({ ...diagnosticInput,
+      child: { ...diagnosticInput.child, stderr: `${semanticFailure}\n`.repeat(1000) },
+    }).failureSignals).toEqual(["unsupportedRefutation"]);
   });
 });
 
@@ -572,6 +875,71 @@ describe("scorer calibration findings", () => {
 });
 
 describe("scorer proxy and isolated runtime", () => {
+  test("retains safe error and recovery metadata through the proxy, checkpoint and final report", async () => {
+    const marker = crypto.randomUUID();
+    const replies = [
+      { status: 429, text: JSON.stringify({ error: { code: 429, message: marker } }) },
+      { status: 200, text: JSON.stringify({ choices: [{ error: { code: 503, message: marker } }],
+        usage: { prompt_tokens: 10, completion_tokens: 2, cost: 0 } }) },
+      { status: 200, text: JSON.stringify({ model: "scorer/model", provider: "Azure",
+        choices: [{ finish_reason: "stop", message: { content: marker } }],
+        usage: { prompt_tokens: 10, completion_tokens: 2, cost: 0.000003 } }) },
+    ];
+    let requestIndex = 0;
+    const upstream = createServer(async (req, res) => {
+      await requestBody(req);
+      const reply = replies[requestIndex++]!;
+      res.writeHead(reply.status, { "content-type": "application/json" });
+      res.end(reply.text);
+    });
+    const upstreamBase = await listen(upstream);
+    const proxy = await startScorerProxy(fixture("clean-comment-only"), "falseFinding", upstreamBase, crypto.randomUUID());
+    const root = await mkdtemp(join(tmpdir(), "postil-scorer-response-metadata-"));
+    try {
+      for (const expected of replies) {
+        const response = await fetch(`${proxy.baseUrl}/chat/completions`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(scorerRequest()),
+        });
+        expect(response.status).toBe(expected.status);
+        expect(await response.text()).toBe(expected.text);
+      }
+      expect(requestIndex).toBe(3);
+      const diagnostics = scorerCaseDiagnostics({
+        child: { exitCode: 0, timedOut: false, stderr: [
+          "postil: finding adjudication validation failed; preserving all generated findings: causal change is not exact changed-source evidence",
+          `postil: finding adjudication validation failed; preserving all generated findings: ${marker}`,
+        ].join("\r\n") }, attempts: proxy.attempts,
+        envelope: { findings: [] }, passed: false,
+      });
+      expect(diagnostics.adjudicationValidationCodes).toEqual(["causalChangeNotExact", "unknownValidationReason"]);
+      expect(diagnostics.adjudicationValidationCodesOmitted).toBe(0);
+      expect(diagnostics.responses.map(({ ordinal, httpStatus, numericErrorCodes, exactCost, accountingIssues }) =>
+        ({ ordinal, httpStatus, numericErrorCodes, exactCost, accountingIssues }))).toEqual([
+        { ordinal: 1, httpStatus: 429, numericErrorCodes: [429], exactCost: "unavailable", accountingIssues: ["usageMissing", "costUnavailable"] },
+        { ordinal: 2, httpStatus: 200, numericErrorCodes: [503], exactCost: "zero", accountingIssues: [] },
+        { ordinal: 3, httpStatus: 200, numericErrorCodes: [], exactCost: "positive", accountingIssues: [] },
+      ]);
+      expect(diagnostics.responses.every((response) => response.phase === "scorer")).toBe(true);
+      expect(diagnostics.responses[1]?.errorLocations).toEqual(["choice"]);
+      expect(diagnostics.responses[1]?.malformedError).toBe(false);
+      expect(diagnostics.responses[2]?.modelIdentityPresent).toBe(true);
+      expect(diagnostics.responses[2]?.providerIdentityPresent).toBe(true);
+      const observed = result({ diagnostics, passed: false, upstreamRequests: 3, usageValid: false });
+      const jsonOut = join(root, "report.json");
+      await writeScorerEvalCheckpoint(jsonOut, ["scorer/model"], 1, 1, [observed]);
+      const partial = await readFile(scorerCheckpointPath(jsonOut), "utf8");
+      expect(JSON.parse(partial).cases[0].diagnostics).toEqual(diagnostics);
+      expect(partial).not.toContain(marker);
+      await finalizeScorerEvalReport(jsonOut, JSON.stringify({ cases: [observed] }));
+      const final = await readFile(jsonOut, "utf8");
+      expect(JSON.parse(final).cases[0].diagnostics).toEqual(diagnostics);
+      expect(final).not.toContain(marker);
+    } finally {
+      await proxy.close(); await close(upstream);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("routes only trusted model and request-shape combinations", () => {
     const azureContract = proxyContract();
     expect(scorerProxyRequestPhase({ model: GENERATOR_MODEL }, azureContract)).toBe("generator");
@@ -761,6 +1129,73 @@ describe("scorer proxy and isolated runtime", () => {
     }
   });
 
+  for (const phase of ["scorer", "adjudication"] as const) {
+    for (const headersReceived of [false, true]) {
+      test(`latches ${phase} timeout ${headersReceived ? "during body" : "before headers"} without another dispatch`, async () => {
+        const sensitive = crypto.randomUUID();
+        let dispatches = 0;
+        const upstream = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+          await requestBody(req);
+          dispatches++;
+          if (dispatches === 1) {
+            if (headersReceived) {
+              res.writeHead(202, { "content-type": "application/json", "x-request-id": sensitive });
+              res.flushHeaders();
+              res.write(JSON.stringify({ private: sensitive }).slice(0, -1));
+            }
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ usage: { prompt_tokens: 3, completion_tokens: 2, cost: 0.001 } }));
+        });
+        const upstreamBase = await listen(upstream);
+        const proxy = await startScorerProxy(
+          fixture("clean-docs-only"), "falseFinding", upstreamBase, sensitive, 100,
+        );
+        const request = (body: object) => fetch(`${proxy.baseUrl}/chat/completions`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        try {
+          const first = await request(phase === "scorer" ? scorerRequest() : adjudicationRequest());
+          expect(first.status).toBe(504);
+          await first.text();
+          for (const body of [scorerRequest(), adjudicationRequest()]) {
+            const retry = await request(body);
+            expect(retry.status).toBe(400);
+            expect(await retry.json()).toEqual({ error: "qualification admission already failed after an upstream timeout" });
+          }
+          expect(dispatches).toBe(1);
+          expect(proxy.attempts).toHaveLength(1);
+          expect(proxy.attempts[0]).toMatchObject({
+            phase, outcome: "timedOut", costUsd: null, costProviderDecimal: null,
+            usageValid: false, usagePresent: false, httpStatus: headersReceived ? 202 : null,
+          });
+          const diagnostics = scorerCaseDiagnostics({
+            child: { exitCode: 1, stderr: "", timedOut: false }, attempts: proxy.attempts,
+          });
+          expect(diagnostics.failureSignals).toContain("upstreamTimeout");
+          expect(diagnostics.responses[0]).toMatchObject({
+            exactCost: "unavailable", accountingIssues: ["responseUnavailable"],
+          });
+          expect(diagnostics.responses[0]?.transport).toEqual({
+            transportPhase: headersReceived ? "readingBody" : "beforeHeaders",
+            headersReceivedMs: headersReceived ? expect.any(Number) : null,
+          });
+          if (headersReceived) {
+            expect(diagnostics.responses[0]!.transport!.headersReceivedMs!).toBeGreaterThanOrEqual(0);
+            expect(diagnostics.responses[0]!.transport!.headersReceivedMs!).toBeLessThanOrEqual(proxy.attempts[0]!.durationMs);
+          }
+          expect(JSON.stringify({ attempts: proxy.attempts, diagnostics })).not.toContain(sensitive);
+        } finally {
+          await proxy.close();
+          upstream.closeAllConnections();
+          if (upstream.listening) await close(upstream);
+        }
+      });
+    }
+  }
+
   test("aborts an in-flight upstream request before proxy teardown waits", async () => {
     let markUpstreamStarted: (() => void) | undefined;
     const upstreamStarted = new Promise<void>((resolve) => {
@@ -948,6 +1383,11 @@ describe("scorer proxy and isolated runtime", () => {
         passed: true,
         findingPublished: false,
         gateFailing: false,
+        diagnostics: {
+          childExitCode: 0, requiredUpstreamAttempts: 2, failureSignals: [], publicationFailureCodes: [],
+          adjudication: { attempts: 1, collectedResponses: 1, validUsageAttempts: 1, exactCostAttempts: 1 },
+          scorer: { attempts: 1, collectedResponses: 1, validUsageAttempts: 1, exactCostAttempts: 1 },
+        },
       });
       expect(scorerRequests).toHaveLength(1);
       const scorerRequest = JSON.parse(scorerRequests[0]!) as {
@@ -1141,7 +1581,57 @@ describe("scorer proxy and isolated runtime", () => {
     ].join("\n"), quotedPath)).toBe(9);
   });
 
+  test("metadata-first requests do not consume the source calibration finding", async () => {
+    const candidate = fixture("huge-low-signal-clean");
+    const expected = falseFinding(candidate);
+    const proxy = await startScorerProxy(
+      { ...candidate, primaryChange: undefined }, "falseFinding",
+      "http://127.0.0.1:9", crypto.randomUUID(),
+    );
+    const prompt = (path: string, line: number, evidence: string) => [
+      "", "Report at most 8 findings; if more exist, keep the most severe.", "",
+      "Review evidence (cite exactly the numbered new-file or change-metadata lines):", "",
+      `### ${path}`, `${line} + ${evidence}`,
+    ].join("\n");
+    const generate = async (user: string) => {
+      const response = await fetch(`${proxy.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-postil-review-route": "source",
+          "x-postil-review-call-phase": "initial",
+        },
+        body: JSON.stringify({ model: GENERATOR_MODEL, messages: [{ role: "user", content: user }] }),
+      });
+      expect(response.status).toBe(200);
+      const responseBody = await response.json();
+      return JSON.parse(responseBody.choices[0].message.content).findings;
+    };
+    try {
+      const metadataPrompt = prompt(".postil/change-metadata", 1,
+        "web/generated-noise.js.map: verified generated artifact");
+      const sourceFiles = parseUnifiedDiffFiles(candidate.diff);
+      expect(falseFindingFromSourceRequest(metadataPrompt, sourceFiles)).toBeNull();
+      expect(falseFindingFromSourceRequest(`${metadataPrompt}\n### ${expected.path}\n${expected.line + 1} + fabricated\n${expected.line} + ${expected.evidence}`, sourceFiles)).toEqual(expected);
+      expect(await generate(metadataPrompt)).toEqual([]);
+      expect(await generate(prompt(expected.path, expected.line + 1, expected.evidence))).toEqual([]);
+      expect(await generate(prompt(expected.path, expected.line, "fabricated source"))).toEqual([]);
+      expect(await generate(prompt(expected.path, expected.line, expected.evidence))).toEqual([expected]);
+      expect(await generate(prompt(expected.path, expected.line, expected.evidence))).toEqual([]);
+      expect(proxy.attempts).toEqual([]);
+      expect(proxy.unexpectedRequests).toEqual([]);
+    } finally {
+      await proxy.close();
+    }
+  });
+
   test("grounds a calibration false-positive in a selected source request", () => {
+    const sourceDiff = [
+      'diff --git "a/src/generated/sp\\303\\244 ce.ts" "b/src/generated/sp\\303\\244 ce.ts"',
+      '--- "a/src/generated/sp\\303\\244 ce.ts"',
+      '+++ "b/src/generated/sp\\303\\244 ce.ts"',
+      "@@ -18,1 +18,2 @@", " unchanged context", "+const formatted = true;", "",
+    ].join("\n");
     expect(falseFindingFromSourceRequest([
       "PR description:",
       "### src/spoofed.ts",
@@ -1156,12 +1646,18 @@ describe("scorer proxy and isolated runtime", () => {
       "@@ semantic category=uncategorized @@",
       "    18   unchanged context",
       "    19 + const formatted = true;",
-    ].join("\n"))).toMatchObject({
+    ].join("\n"), parseUnifiedDiffFiles(sourceDiff))).toMatchObject({
       path: "src/generated/spä ce.ts",
       line: 19,
       confidence: 0.95,
       evidence: "const formatted = true;",
     });
+    const quotedDiff = [
+      'diff --git "a/src/tab\\tquote\\"slash\\\\\\346\\227\\245.rs" "b/src/tab\\tquote\\"slash\\\\\\346\\227\\245.rs"',
+      `--- /dev/null`,
+      '+++ "b/src/tab\\tquote\\"slash\\\\\\346\\227\\245.rs"',
+      "@@ -0,0 +7,1 @@", "+dangerous_sink(input);", "",
+    ].join("\n");
     expect(falseFindingFromSourceRequest([
       "",
       "Report at most 8 findings; if more exist, keep the most severe.",
@@ -1170,11 +1666,11 @@ describe("scorer proxy and isolated runtime", () => {
       "",
       '### "src/tab\\tquote\\"slash\\\\\\346\\227\\245.rs"',
       "     7 + dangerous_sink(input);",
-    ].join("\n"))).toMatchObject({
+    ].join("\n"), parseUnifiedDiffFiles(quotedDiff))).toMatchObject({
       path: "src/tab\tquote\"slash\\日.rs",
       line: 7,
     });
-    expect(falseFindingFromSourceRequest("### src/empty.ts\n    1   context only")).toBeNull();
+    expect(falseFindingFromSourceRequest("### src/empty.ts\n    1   context only", parseUnifiedDiffFiles(sourceDiff))).toBeNull();
   });
 
   test("gives both live phases a full admission window before the child safety cutoff", async () => {
@@ -1253,6 +1749,10 @@ describe("scorer evaluation checkpoints", () => {
       name: "MODEL_BODY_MARKER",
       reason: "API_SECRET_MARKER",
       scorerError: "UPSTREAM_RESPONSE_MARKER",
+      diagnostics: scorerCaseDiagnostics({
+        child: { exitCode: undefined, stderr: "API_SECRET_MARKER", timedOut: true },
+        attempts: [], passed: false,
+      }),
     });
     try {
       await writeScorerEvalCheckpoint(jsonOut, ["scorer/model"], 1, 2, [sensitive]);
@@ -1268,6 +1768,7 @@ describe("scorer evaluation checkpoints", () => {
       });
       expect(first.cases).toHaveLength(1);
       expect(first.cases[0]?.publicationValid).toBe(true);
+      expect(first.cases[0]?.diagnostics).toEqual(sensitive.diagnostics);
       expect(firstRaw).not.toContain("MODEL_BODY_MARKER");
       expect(firstRaw).not.toContain("API_SECRET_MARKER");
       expect(firstRaw).not.toContain("UPSTREAM_RESPONSE_MARKER");
@@ -1486,6 +1987,24 @@ describe("aggregate", () => {
     });
   });
 
+  test("admits a 30-second maximum without relaxing percentile limits", () => {
+    expect(SCORER_MAX_CASE_MS).toBe(30_000);
+    expect(SCORER_PROXY_UPSTREAM_TIMEOUT_MS).toBe(30_000);
+    expect(SCORER_CASE_EXEC_TIMEOUT_MS).toBe(65_000);
+    const cases = qualificationCases(3);
+    cases[0]!.durationMs = 30_000;
+    expect(aggregate("scorer/model", cases, 3)).toMatchObject({
+      passed: true, maxDurationMs: 30_000, p50DurationMs: 1000, p95DurationMs: 1000,
+    });
+    cases[0]!.durationMs = 30_001;
+    expect(aggregate("scorer/model", cases, 3).admissionFailures)
+      .toContain("max latency 30001ms exceeds 30000ms");
+    for (const entry of cases) entry.durationMs = 10_001;
+    const failures = aggregate("scorer/model", cases, 3).admissionFailures;
+    expect(failures).toContain("p50 latency 10001ms exceeds 5000ms");
+    expect(failures).toContain("p95 latency 10001ms exceeds 10000ms");
+  });
+
   test("reports a timed-out scorer case without double-counting a structured failure", () => {
     const cases = qualificationCases(1);
     cases[0] = result({
@@ -1535,7 +2054,7 @@ describe("aggregate", () => {
       c.findingPublished = true;
       c.passed = false;
     }
-    cases[0]!.durationMs = 20_001;
+    cases[0]!.durationMs = SCORER_MAX_CASE_MS + 1;
     cases[1]!.costUsd = null;
     const aggregateResult = aggregate("scorer/model", cases, 5);
     expect(aggregateResult.passed).toBe(false);
@@ -1646,6 +2165,13 @@ describe("qualification utilities", () => {
       cases: [],
     });
     expect(qualificationExitCode(report([passing]))).toBe(0);
+    const observedCases = qualificationCases(1).map((entry) => ({
+      ...entry,
+      diagnostics: scorerCaseDiagnostics({ child: { exitCode: 0, stderr: "", timedOut: false },
+        attempts: [], envelope: { findings: [] }, passed: entry.passed }),
+    }));
+    expect(aggregate("scorer/model", observedCases, 1)).toEqual(passing);
+    expect(qualificationExitCode({ ...report([passing]), cases: observedCases })).toBe(0);
     expect(qualificationExitCode(report([{ ...passing, passed: false }]))).toBe(1);
     expect(qualificationExitCode({ ...report([passing]), completedCases: 1, matrixComplete: false })).toBe(1);
     expect(qualificationExitCode(report([]))).toBe(1);
@@ -1653,6 +2179,41 @@ describe("qualification utilities", () => {
 });
 
 describe("formatReport", () => {
+  test("reports estimated timeout cost as unknown until exact accounting is complete", () => {
+    const cases = qualificationCases(1);
+    const reportFor = (entries: ScorerEvalCase[]): ScorerEvalReport => ({
+      generatedAt: "2026-07-11T00:00:00.000Z",
+      qualificationSourceSha: "a".repeat(40), cliBinarySha256: "b".repeat(64),
+      apiBase: "https://example.test/v1", upstreamProvider: "test-provider",
+      upstreamProviderRoute: "test-provider/route", ...scorerReportContract(),
+      repeats: 1, completedCases: entries.length, totalCases: entries.length,
+      matrixComplete: true, passed: false,
+      models: [aggregate("scorer/model", entries, 1)], cases: entries,
+    });
+    const complete = reportFor(cases);
+    expect(complete.models[0]!.pricingKnown).toBe(true);
+    expect(complete.models[0]!.passed).toBe(true);
+    expect(formatReport(complete)).toContain("$0.000100");
+    expect(formatReport(complete)).toContain("Observed provider cost: $0.0012 (complete accounting)");
+    for (const accounting of [
+      { costProviderDecimal: null, usageAccountingComplete: false },
+      { costProviderDecimal: null, usageAccountingComplete: true },
+      { costProviderDecimal: "0.0001", usageAccountingComplete: false },
+    ]) {
+      const entries = [...cases];
+      entries[0] = { ...entries[0]!, ...accounting, timedOut: true, passed: false, costUsd: 0.001 };
+      const report = reportFor(entries);
+      expect(report.models[0]!.pricingKnown).toBe(false);
+      expect(report.models[0]!.admissionFailures).toContain("pricing missing for one or more cases");
+      expect(report.models[0]!.passed).toBe(false);
+      const text = formatReport(report);
+      expect(text.split("\n").find((line) => line.startsWith("scorer/model"))).toContain("unknown");
+      expect(text).toContain("Observed provider cost: incomplete accounting");
+      expect(text).not.toContain("(complete accounting)");
+    }
+  });
+
+
   test("prints comparable scorer metrics", () => {
     const report: ScorerEvalReport = {
       generatedAt: "2026-07-11T00:00:00.000Z",
@@ -1774,3 +2335,356 @@ describe("formatReport", () => {
     )).toBe("0.000000123");
   });
 });
+
+
+function provenanceRecord(overrides: Record<string, unknown> = {}) {
+  return {
+    attempt: null, call: 1, code: "noArray", event: "parserRejected", expected: 1,
+    field: null, finish: null, observed: null, phase: "adjudication", stage: "arrayExtraction", version: 1,
+    ...overrides,
+  };
+}
+const provenanceLine = (value: unknown) => `${ADJUDICATION_OUTPUT_PREFIX}${JSON.stringify(value)}`;
+
+describe("finite adjudication provenance", () => {
+  test("accepts only canonical closed bounded records and retains ordered duplicates", () => {
+    const line = provenanceLine(provenanceRecord());
+    expect(adjudicationOutput("")).toBeUndefined();
+    expect(adjudicationOutput(`${line}\n${line}`)).toMatchObject({
+      records: [provenanceRecord(), provenanceRecord()], malformed: 0, duplicates: 1, omitted: 0,
+    });
+    const hostile = String.fromCharCode(115, 107, 45) + crypto.randomUUID();
+    const mutations = [
+      { version: 2 }, { phase: hostile }, { event: hostile }, { stage: hostile }, { code: hostile },
+      { event: ["callStarted"], stage: "chatTerminal", code: "started", expected: null },
+      { event: "callStarted", stage: ["chatTerminal"], code: "started", expected: null },
+      { call: 0 }, { call: 65 }, { attempt: 1 }, { expected: 21 }, { expected: -1 },
+      { field: hostile }, { finish: hostile }, { observed: 1 }, { [hostile]: true },
+      { code: { secret: hostile } }, { expected: [] },
+    ];
+    for (const mutation of mutations) {
+      const parsed = adjudicationOutput(provenanceLine(provenanceRecord(mutation)));
+      expect(parsed?.records.length).toBe(0);
+      expect(parsed?.malformed).toBe(1);
+      expect(JSON.stringify(parsed).includes(hostile)).toBe(false);
+    }
+    for (const bad of [
+      line.replace('"version":1', '"version":2,"version":1'),
+      line + " ",
+      ADJUDICATION_OUTPUT_PREFIX + "x".repeat(513),
+      ADJUDICATION_OUTPUT_PREFIX + "é".repeat(256),
+    ]) expect(adjudicationOutput(bad)?.malformed).toBe(1);
+    const bounded = adjudicationOutput(Array.from({ length: 40 }, () => line).join("\n"));
+    expect(bounded).toMatchObject({ malformed: 0, duplicates: 31, omitted: 8 });
+    expect(bounded?.records.length).toBe(32);
+    expect(adjudicationOutput(`${line}\n`.repeat(66_000))?.omitted).toBe(65535);
+    const invalidEnvelope = scorerCaseDiagnostics({
+      child: { exitCode: 1, stderr: line, timedOut: false }, attempts: [], passed: false,
+    });
+    expect(invalidEnvelope.failureSignals).toContain("invalidEnvelope");
+    expect(invalidEnvelope.adjudicationOutput?.records).toEqual([provenanceRecord()]);
+    const events = [
+      provenanceRecord({ code: "started", event: "callStarted", stage: "chatTerminal", expected: null }),
+      provenanceRecord({ code: "emptyContent", event: "attemptRejected", stage: "endpointContent", attempt: 1, expected: null }),
+      provenanceRecord({ code: "accepted", event: "parsed", stage: "resultCount", observed: 1 }),
+    ];
+    expect(adjudicationOutput(events.map(provenanceLine).join("\n"))?.records).toEqual(events);
+  });
+
+  test("mock accepts only original JSON or its exact correction suffix", () => {
+    const request = (user: string) => JSON.stringify({ messages: [
+      { role: "system", content: "Postil's single finding adjudicator" }, { role: "user", content: user },
+    ] });
+    expect(adjudicationResponse(request('{"candidates":[]}'))).toBe("[]");
+    expect(adjudicationResponse(request('{"candidates":[]}' + ADJUDICATION_CORRECTION_SUFFIX))).toBe("[]");
+    for (const suffix of [" arbitrary", ADJUDICATION_CORRECTION_SUFFIX + " extra", ADJUDICATION_CORRECTION_SUFFIX.repeat(2)]) {
+      expect(() => adjudicationResponse(request('{"candidates":[]}' + suffix))).toThrow();
+    }
+  });
+
+  test("accepts exactly the bounded call phases alongside legacy records", () => {
+    const phased = (call: number, callPhase: unknown) => {
+      const { attempt, call: _, ...rest } = provenanceRecord();
+      return { attempt, call, callPhase, ...rest };
+    };
+    for (const record of [phased(1, "initial"), phased(2, "schema-repair"), phased(2, "semantic-retry")]) {
+      const line = provenanceLine(record);
+      expect(adjudicationOutput(line)).toEqual({ records: [record], malformed: 0, duplicates: 0, omitted: 0 });
+      for (const bad of [
+        line.replace('"callPhase":', '"callPhase":"initial","callPhase":'),
+        line.replace('"version":1', '"other":0,"version":1'),
+      ]) expect(adjudicationOutput(bad)?.malformed).toBe(1);
+    }
+    for (const record of [phased(1, "semantic-retry"), phased(1, "schema-repair"), phased(2, "initial"),
+      phased(3, "semantic-retry"), phased(2, null), phased(1, "unknown"), phased(1, {}),
+      provenanceRecord({ call: 2 }), provenanceRecord({ callPhase: undefined, call: 2 })]) {
+      expect(adjudicationOutput(provenanceLine(record))?.records).toEqual([]);
+      expect(adjudicationOutput(provenanceLine(record))?.malformed).toBe(1);
+    }
+    const line = provenanceLine(phased(2, "semantic-retry"));
+    expect(adjudicationOutput(`${line}\n${line}`)).toMatchObject({ duplicates: 1, malformed: 0 });
+    expect(adjudicationOutput(`${line}\n`.repeat(40))).toMatchObject({ duplicates: 31, omitted: 8, malformed: 0 });
+  });
+
+  test("real child preserves baseline behavior with enabled counted scorer and mock publication", async () => {
+    const baseBinary = process.env.POSTIL_PROVENANCE_BASE_BIN;
+    const binaries = baseBinary ? [baseBinary, postilBinaryPath()] : [postilBinaryPath()];
+    const hostile = String.fromCharCode(115, 107, 45) + crypto.randomUUID();
+    const modes = ["accepted", "fenced", "noArray", "unclosedArray", "jsonSyntax", "resultCountMismatch",
+      "missingKnownField", "unknownField", "invalidEnum", "endpointMalformed", "emptyRecovered",
+      "missingChoicesRecovered", "emptyTerminal", "length", "tool_calls", "absentFinish",
+      "unknownRecovered", "unknownTerminal", "syntaxThenUnknown"];
+    const keyName = "POSTIL_PROVENANCE_LOCAL_KEY";
+    const previous = process.env[keyName];
+    process.env[keyName] = crypto.randomUUID();
+    const pricing = { promptUsdPerToken: 0.000001, completionUsdPerToken: 0.000002,
+      inputMicrosPerMillionTokens: 1_000_000, outputMicrosPerMillionTokens: 2_000_000 };
+    const root = await mkdtemp(join(tmpdir(), "postil-provenance-e2e-"));
+    let mode = "accepted";
+    let adjudicationCalls = 0;
+    let scorerCalls = 0;
+    let requests: string[] = [];
+    const upstream = createServer(async (req, res) => {
+      const body = await requestBody(req);
+      requests.push(body);
+      const adjudication = adjudicationResponse(body);
+      let content = adjudication ?? JSON.stringify({ scores: [{ confidence: 0.2, kind: "uncertainty",
+        reason: "The claimed runtime break is unsupported by the change." }] });
+      let finish: string | undefined = "stop";
+      if (adjudication !== null) {
+        adjudicationCalls++;
+        if (mode === "endpointMalformed") { res.writeHead(200); res.end("{?"); return; }
+        if (mode === "missingChoicesRecovered" && adjudicationCalls === 1) {
+          res.writeHead(200); res.end(JSON.stringify({ usage: { prompt_tokens: 30, completion_tokens: 10, cost: 0.000045 } })); return;
+        }
+        if (mode === "unknownTerminal" || mode === "syntaxThenUnknown" && adjudicationCalls === 2 ||
+          mode === "unknownRecovered" && adjudicationCalls === 1) {
+          content = JSON.stringify([{ ...JSON.parse(adjudication)[0], candidateId: "unknown-candidate" }]);
+        }
+        if (mode === "syntaxThenUnknown" && adjudicationCalls === 1) content = "no array";
+        if (mode === "noArray") content = `refusal ${hostile} https://example.invalid/${hostile}`;
+        if (mode === "unclosedArray") content = "[";
+        if (mode === "jsonSyntax") content = "[?]";
+        if (mode === "resultCountMismatch") content = "[]";
+        if (mode === "missingKnownField") content = "[{}]";
+        if (mode === "unknownField") content = JSON.stringify([{ ...JSON.parse(adjudication)[0], [hostile]: hostile }]);
+        if (mode === "invalidEnum") content = JSON.stringify([{ ...JSON.parse(adjudication)[0], status: hostile }]);
+        if (mode === "emptyTerminal" || (mode === "emptyRecovered" && adjudicationCalls === 1)) content = " ";
+        if (mode === "length" || mode === "tool_calls") finish = mode;
+        if (mode === "absentFinish") finish = undefined;
+        if (mode === "fenced") content = `prose \`\`\`json\n${adjudication}\n\`\`\``;
+      } else scorerCalls++;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ model: TEST_SCORER_MODEL, provider: "Azure",
+        choices: [{ finish_reason: finish, message: { content } }],
+        usage: { prompt_tokens: 30, completion_tokens: 10, cost: 0.000045 } }));
+    });
+    const apiBase = await listen(upstream);
+    try {
+      for (mode of modes) {
+        const observations = [];
+        for (const [index, binary] of binaries.entries()) {
+          adjudicationCalls = 0; scorerCalls = 0; requests = [];
+          const runRoot = join(root, mode, String(index));
+          const c = fixture("clean-comment-only");
+          const evaluation = await runScorerEvalCase(c, "falseFinding", TEST_SCORER_MODEL, 1,
+            binary, runRoot, apiBase, keyName, pricing);
+          const artifacts = join(runRoot, safeSegment(TEST_SCORER_MODEL), "repeat-1", c.id, "artifacts");
+          const envelope = envelopeV1.parse(JSON.parse(await readFile(join(artifacts, "stdout.json"), "utf8")));
+          const success = ["accepted", "fenced", "emptyRecovered", "missingChoicesRecovered", "unknownRecovered"].includes(mode);
+          const corrected = ["noArray", "unclosedArray", "jsonSyntax", "resultCountMismatch",
+            "missingKnownField", "unknownField", "invalidEnum", "unknownRecovered", "unknownTerminal", "syntaxThenUnknown"].includes(mode);
+          expect(evaluation.envelopeProduced).toBe(true);
+          expect(envelope.findings.some((finding) => finding.path === ".postil/model-output")).toBe(!success);
+          const publication = JSON.parse(await readFile(join(artifacts, "publication-telemetry.json"), "utf8"));
+          expect(publication.checkRunCreates).toBe(2);
+          expect(publication.checkRunCompletions).toBe(2);
+          expect(publication.finalFindings).toBe(success ? 0 : 2);
+          expect(scorerCalls).toBe(success ? 1 : 0);
+          expect(evaluation.gateFailing).toBe(!success);
+          expect(evaluation.findingPublished).toBe(!success);
+          expect(evaluation.finalConfidence).toBe(success ? 0.2 : 0.95);
+          expect(evaluation.diagnostics?.scorer.attempts).toBe(success ? 1 : 0);
+          expect(evaluation.diagnostics?.childExitCode).toBe(success ? 0 : 1);
+          const projection = evaluation.diagnostics?.adjudicationOutput;
+          if (baseBinary && index === 0) expect(projection).toBeUndefined();
+          else {
+            expect(projection?.malformed).toBe(0);
+            expect(projection?.records[0]?.event).toBe("callStarted");
+            const records = projection!.records;
+            expect(projection?.duplicates).toBe(0);
+            expect(projection?.omitted).toBe(0);
+            const phase = ["unknownRecovered", "unknownTerminal"].includes(mode) ? "semantic-retry" : "schema-repair";
+            expect(records.filter((record) => record.event === "callStarted")
+              .map(({ call, callPhase }) => ({ call, callPhase }))).toEqual(corrected
+              ? [{ call: 1, callPhase: "initial" }, { call: 2, callPhase: phase }]
+              : [{ call: 1, callPhase: "initial" }]);
+            expect(records.every((record) => record.call === 1 ? record.callPhase === "initial"
+              : corrected && record.call === 2 && record.callPhase === phase)).toBe(true);
+            const transportRecovered = ["emptyRecovered", "missingChoicesRecovered"].includes(mode);
+            const expectedCalls = corrected || transportRecovered || mode === "emptyTerminal" ? 2 : 1;
+            expect(adjudicationCalls).toBe(expectedCalls);
+            const adjudicationRequests = requests.map((body) => JSON.parse(body))
+              .filter((body) => body.messages.some((message: { content?: string }) =>
+                message.content?.includes("Postil's single finding adjudicator")));
+            expect(adjudicationRequests.length).toBe(expectedCalls);
+            for (const request of adjudicationRequests.slice(1)) {
+              const expected = structuredClone(adjudicationRequests[0]);
+              if (corrected) expected.messages.findLast((message: { role?: string }) => message.role === "user").content += ADJUDICATION_CORRECTION_SUFFIX;
+              expect(request).toEqual(expected);
+            }
+            expect(evaluation.diagnostics?.adjudication.attempts).toBe(expectedCalls);
+            expect(evaluation.diagnostics?.adjudication.validUsageAttempts).toBe(mode === "endpointMalformed" ? 0 : expectedCalls);
+            expect(evaluation.diagnostics?.adjudication.exactCostAttempts).toBe(mode === "endpointMalformed" ? 0 : expectedCalls);
+            const usage = envelope.modelUsage?.filter((usage) => usage.role === "findingScorer") ?? [];
+            expect(usage.length).toBe(expectedCalls + scorerCalls);
+            if (mode !== "endpointMalformed") {
+              expect(usage.every((entry) => entry.accountingComplete)).toBe(true);
+              expect(usage.reduce((sum, entry) => sum + entry.promptTokens, 0)).toBe(30 * (expectedCalls + scorerCalls));
+              expect(usage.reduce((sum, entry) => sum + entry.completionTokens, 0)).toBe(10 * (expectedCalls + scorerCalls));
+              expect(usage.reduce((sum, entry) => sum + entry.costMicros!, 0)).toBe(45 * (expectedCalls + scorerCalls));
+            }
+            const expectedCode = success || ["unknownTerminal", "syntaxThenUnknown"].includes(mode) ? "accepted" :
+              mode === "emptyTerminal" ? "emptyContent" :
+              ["length", "tool_calls", "absentFinish"].includes(mode) ? "nonterminalStop" : mode;
+            expect(projection?.records.at(-1)?.code).toBe(expectedCode);
+            if (["length", "tool_calls", "absentFinish"].includes(mode)) {
+              expect(projection?.records.at(-1)?.finish).toBe(mode === "absentFinish" ? "absent" : mode);
+              expect(adjudicationCalls).toBe(1);
+            }
+            expect(projection?.records.at(-1)?.event).toBe(success || ["unknownTerminal", "syntaxThenUnknown"].includes(mode) ? "parsed" :
+              ["endpointMalformed", "emptyTerminal", "length", "tool_calls", "absentFinish"].includes(mode) ? "callFailed" : "parserRejected");
+            expect(JSON.stringify(projection).includes(hostile)).toBe(false);
+            if (mode === "emptyRecovered" || mode === "missingChoicesRecovered") {
+              expect(projection?.records.map((record) => record.event)).toEqual(["callStarted", "attemptRejected", "parsed"]);
+              expect(projection?.records[1]?.attempt).toBe(1);
+            }
+            const jsonOut = join(root, "finite.json");
+            await writeScorerEvalCheckpoint(jsonOut, [TEST_SCORER_MODEL], 1, 36, [evaluation]);
+            const partial = JSON.parse(await readFile(scorerCheckpointPath(jsonOut), "utf8"));
+            expect(partial.cases[0].diagnostics.adjudicationOutput).toEqual(projection);
+            await finalizeScorerEvalReport(jsonOut, JSON.stringify({ diagnostics: evaluation.diagnostics }));
+            expect((await readFile(jsonOut, "utf8")).includes(hostile)).toBe(false);
+            const clean = { ...evaluation, diagnostics: undefined };
+            const replaced = { ...evaluation, diagnostics: { ...evaluation.diagnostics!, adjudicationOutput: undefined } };
+            expect(scorerCasePasses(clean)).toBe(scorerCasePasses(evaluation));
+            expect(isAdmissionFatalStructuralResult(replaced, TEST_SCORER_MODEL)).toBe(isAdmissionFatalStructuralResult(evaluation, TEST_SCORER_MODEL));
+            expect(aggregate(TEST_SCORER_MODEL, [clean], 3)).toEqual(aggregate(TEST_SCORER_MODEL, [evaluation], 3));
+            const decision = (entry: ScorerEvalCase) => qualificationExitCode({
+              ...scorerReportContract(), generatedAt: "", qualificationSourceSha: "a".repeat(40),
+              cliBinarySha256: "b".repeat(64), apiBase, upstreamProvider: "Azure", upstreamProviderRoute: "azure/us",
+              repeats: 3, completedCases: 1, totalCases: 36, matrixComplete: false, passed: false,
+              models: [aggregate(TEST_SCORER_MODEL, [entry], 3)], cases: [entry],
+            });
+            expect(decision(clean)).toBe(decision(evaluation));
+            expect(decision(replaced)).toBe(1);
+          }
+          observations.push({ requests: requests.map((body) => createHash("sha256").update(body).digest("hex")), adjudicationCalls, scorerCalls,
+            semantic: { findings: envelope.findings, gate: envelope.gate, counts: envelope.counts,
+              modelUsage: envelope.modelUsage, modelIncidents: envelope.modelIncidents,
+              usage: envelope.usage, publication, publicationValid: evaluation.publicationValid } });
+        }
+        if (baseBinary) expect(observations[1]).toEqual(observations[0]);
+      }
+    } finally {
+      if (previous === undefined) delete process.env[keyName]; else process.env[keyName] = previous;
+      await close(upstream);
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 240_000);
+});
+
+
+test("diagnostic custody rejects dirty, stale and mismatched inputs before generation and uses the strict route locally", async () => {
+  const exec = promisify(execFileCallback);
+  const repositoryRoot = resolve(import.meta.dir, "..", "..");
+  const sourceSha = (await exec("git", ["rev-parse", "HEAD"], { cwd: repositoryRoot })).stdout.trim();
+  const paths = (await exec("git", ["ls-files", "-z", "--", "bench/src", "bench/fixtures",
+    "bench/evaluator-contract-sources.json", "bench/review-contract-sources.json", "bench/package.json",
+    "bench/bun.lock", "config.toml", "provisional-models.json"], { cwd: repositoryRoot })).stdout.split("\0").filter(Boolean);
+  const evaluatorSha256 = scorerEvaluatorDigest(await Promise.all(paths.map(async (path) => ({ path,
+    contents: await readFile(join(repositoryRoot, path)) }))));
+  const binary = postilBinaryPath();
+  const cliBinarySha256 = createHash("sha256").update(await readFile(binary)).digest("hex");
+  const input = { binary, sourceSha, evaluatorSha256, cliBinarySha256, keyName: "POSTIL_API_KEY" };
+  const pricedModels = [...new Set([GENERATOR_MODEL, ...(await loadEmbeddedScorerDefaults()).qualification_candidates])];
+  const keyPrevious = process.env.POSTIL_API_KEY;
+  process.env.POSTIL_API_KEY = crypto.randomUUID();
+  const dirty = await mkdtemp(join(tmpdir(), "postil-diagnostic-dirty-"));
+  await exec("git", ["init", dirty]);
+  await writeFile(join(dirty, "source.rs"), "dirty source\n");
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  let pricingCalls = 0;
+  let adjudicationCalls = 0;
+  let scorerCalls = 0;
+  let identityFailures = 0;
+  let identityMode = "valid";
+  const requests: string[] = [];
+  const upstream = createServer(async (req, res) => {
+    const body = await requestBody(req);
+    requests.push(body);
+    const adjudication = adjudicationResponse(body);
+    if (adjudication !== null) adjudicationCalls++; else scorerCalls++;
+    const omitIdentity = adjudication !== null && (identityMode === "missingTerminal" ||
+      identityMode === "missingRecovered" && adjudicationCalls === 1);
+    if (omitIdentity) identityFailures++;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ...(omitIdentity ? {} : { model: JSON.parse(body).model, provider: "Azure" }),
+      choices: [{ finish_reason: "stop", message: { content: adjudication ?? JSON.stringify({
+        scores: [{ confidence: 0.2, kind: "uncertainty", reason: "The claimed runtime break is unsupported by the change." }],
+      }) } }], usage: { prompt_tokens: 30, completion_tokens: 10, cost: 0.000045 } }));
+  });
+  const localBase = await listen(upstream);
+  globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const target = String(url);
+    if (new URL(target).origin === "https://openrouter.ai" && new URL(target).pathname === "/api/v1/endpoints/zdr") {
+      calls++; pricingCalls++;
+      return Response.json({ data: pricedModels.map(model_id => ({ model_id, provider_name: "Azure", tag: "azure/us", status: 0,
+        supported_parameters: ["max_tokens", "max_completion_tokens", "reasoning", "reasoning_effort", "temperature", "response_format", "structured_outputs"],
+        pricing: { prompt: "0.000001", completion: "0.000002" } })) });
+    }
+    if (new URL(target).origin === "https://openrouter.ai" && new URL(target).pathname === "/api/v1/chat/completions") {
+      calls++;
+      return originalFetch(`${localBase}/chat/completions`, init);
+    }
+    // Mock forge/capture traffic is loopback; no other destination is allowed.
+    if (new URL(target).hostname !== "127.0.0.1") throw new Error("unexpected diagnostic destination");
+    return originalFetch(url, init);
+  }) as typeof fetch;
+  try {
+    await expect(assertScorerDiagnosticCustody({ ...input, repositoryRoot: dirty })).rejects.toThrow();
+    await expect(runScorerDiagnostic({ ...input, sourceSha: "0".repeat(40) })).rejects.toThrow();
+    await expect(runScorerDiagnostic({ ...input, evaluatorSha256: "0".repeat(64) })).rejects.toThrow();
+    await expect(runScorerDiagnostic({ ...input, cliBinarySha256: "0".repeat(64) })).rejects.toThrow();
+    expect(calls).toBe(0);
+    for (identityMode of ["valid", "missingRecovered", "missingTerminal"]) {
+      adjudicationCalls = 0; scorerCalls = 0; identityFailures = 0;
+      const diagnostic = await runScorerDiagnostic(input);
+      expect(diagnostic).toMatchObject({ diagnosticOnly: true, matrixComplete: false,
+        fixture: "clean-comment-only", scenario: "falseFinding", repeat: 1,
+        upstreamTimeoutMs: 30_000, childTimeoutMs: 65_000,
+        custody: { qualificationSourceSha: sourceSha, cliBinarySha256, evaluatorSha256 },
+        providerContract: { upstreamProviderIdentity: "Azure", upstreamProviderRoute: "azure/us",
+          dataCollection: "deny", zeroDataRetention: true, allowFallbacks: false },
+      });
+      expect(diagnostic.diagnostics?.adjudicationOutput?.malformed).toBe(0);
+      const records = diagnostic.diagnostics?.adjudicationOutput?.records ?? [];
+      expect(records.at(-1)?.event).toBe(identityMode === "missingTerminal" ? "callFailed" : "parsed");
+      expect(scorerCalls).toBe(identityMode === "missingTerminal" ? 0 : 1);
+      expect(identityFailures).toBe(identityMode === "valid" ? 0 : identityMode === "missingRecovered" ? 1 : 3);
+      expect(diagnostic.findingPublished).toBe(identityMode === "missingTerminal");
+      expect(diagnostic.gateFailing).toBe(identityMode === "missingTerminal");
+      if (identityMode === "missingRecovered") expect(records[1]).toMatchObject({
+        event: "attemptRejected", code: "identityMissing", attempt: 1, call: 1,
+      });
+    }
+    expect(pricingCalls).toBe(3);
+    expect(requests.length).toBeGreaterThan(0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (keyPrevious === undefined) delete process.env.POSTIL_API_KEY; else process.env.POSTIL_API_KEY = keyPrevious;
+    await close(upstream);
+    await rm(dirty, { recursive: true, force: true });
+  }
+}, 120_000);

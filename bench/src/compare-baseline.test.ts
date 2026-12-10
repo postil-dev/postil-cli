@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { cases } from "../fixtures/cases";
 import {
@@ -42,12 +44,19 @@ import {
 import {
   formatCanonicalDecimal,
   parseCanonicalDecimal,
+  providerContractEvidence,
   providerContractSha256,
   sumCanonicalDecimals,
   type ProviderContractEvidence,
 } from "./livemodels-score";
 
-test("committed baseline authority matches the current benchmark sources", async () => {
+const historicalImport = "7ae07f4c2c62256d837860deb76e498706e3ac5b";
+const historicalArtifact = (path: string): string => execFileSync(
+  "git", ["show", `${historicalImport}:${path}`],
+  { cwd: resolve(import.meta.dir, "../.."), encoding: "utf8" },
+);
+
+test("retained EU baseline preserves historical identity and rejects the current corpus", async () => {
   const baseline = parseBaselineFile(JSON.parse(
     await readFile(resolve(import.meta.dir, "..", "baseline.json"), "utf8"),
   ));
@@ -55,8 +64,10 @@ test("committed baseline authority matches the current benchmark sources", async
     .update(JSON.stringify(cases.map((input) => benchmarkCase.parse(input))))
     .digest("hex");
 
-  expect(baseline.corpus.fixtureCorpusSha256).toBe(fixtureCorpusSha256);
-  expect(baseline.corpus.evaluatorSha256).toBe(await evaluatorSourceSha256());
+  const historical = parseBaselineFile(JSON.parse(historicalArtifact("bench/baseline.json")));
+  expect(baseline.corpus).toEqual(historical.corpus);
+  expect(baseline.corpus.fixtureCorpusSha256).not.toBe(fixtureCorpusSha256);
+  expect(baseline.corpus.evaluatorSha256).not.toBe(await evaluatorSourceSha256());
 });
 
 test("committed Luna baseline is either fail-closed or has a valid ten-report calibration", async () => {
@@ -77,6 +88,117 @@ test("committed Luna baseline is either fail-closed or has a valid ten-report ca
   }
   expect(profile.calibration.reportCount).toBe(10);
   expect(() => assertBaselineCalibrationIntegrity(profile)).not.toThrow();
+});
+
+test("release prerequisite rejects an unpopulated US baseline before attestation or model calls", async () => {
+  const workflow = await readFile(resolve(import.meta.dir, "..", "..", ".github/workflows/release.yml"), "utf8");
+  const start = workflow.indexOf('          jq -e --arg profile "$profile"');
+  const end = workflow.indexOf('          source_sha=', start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const prerequisite = workflow.slice(start, end);
+  expect(prerequisite).toContain("main-branch first-attempt calibration attestation");
+  const directory = await mkdtemp(resolve(tmpdir(), "postil-calibration-prerequisite-"));
+  try {
+    await mkdir(resolve(directory, "bench"));
+    const check = async (): Promise<{ code: number; output: string }> => {
+      const child = Bun.spawn(["bash", "-c", 'set -euo pipefail\nprofile="openai/gpt-6-luna"\n' + prerequisite], {
+        cwd: directory, stdout: "pipe", stderr: "pipe", timeout: 10_000,
+      });
+      const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      return { code, output: stdout + stderr };
+    };
+    const baseline = (populated: boolean) => JSON.stringify({ profiles: { "openai/gpt-6-luna": { populated } } });
+    await writeFile(resolve(directory, "bench/baseline-gpt6-us.json"), baseline(false));
+    const missing = await check();
+    expect(missing.code).toBe(1);
+    expect(missing.output).toContain("New releases require the populated Azure/US baseline");
+    await writeFile(resolve(directory, "bench/baseline-gpt6-us.attestation.json"), JSON.stringify({ fixture: true }));
+    expect((await check()).code).toBe(1);
+    await writeFile(resolve(directory, "bench/baseline-gpt6-us.json"), baseline(true));
+    expect((await check()).code).toBe(0);
+    await writeFile(resolve(directory, "bench/baseline-gpt6-us.attestation.json"), "");
+    expect((await check()).code).toBe(1);
+    expect(workflow.indexOf("gh attestation verify", end)).toBeGreaterThan(end);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("retained attested US calibration binds its source and route while the embedded provider stays on Azure/EU", async () => {
+  const root = resolve(import.meta.dir, "..", "..");
+  const [usBytes, euBytes, attestationBytes, us, eu] = await Promise.all([
+    historicalArtifact("bench/baseline-us.json"),
+    historicalArtifact("bench/baseline.json"),
+    historicalArtifact("bench/baseline-us.attestation.json"),
+    screeningProfileMetadata(resolve(root, "provisional-models-us.json")),
+    screeningProfileMetadata(resolve(root, "provisional-models-eu.json")),
+  ]);
+
+  const euBaseline = parseBaselineFile(JSON.parse(euBytes));
+  const usBaseline = parseBaselineFile(JSON.parse(usBytes));
+  expect(euBaseline.profiles["openai/gpt-5.6-luna"]?.populated).toBe(true);
+  const usBaselineProfile = usBaseline.profiles["openai/gpt-5.6-luna"];
+  expect(usBaselineProfile).toBeDefined();
+  expect(usBaselineProfile?.populated).toBe(true);
+  if (!usBaselineProfile?.populated || !isCalibratedBaselineProfile(usBaselineProfile)) {
+    throw new Error("US baseline must contain calibration evidence");
+  }
+  expect(usBaselineProfile.calibration.reportCount).toBe(10);
+  expect(() => assertBaselineCalibrationIntegrity(usBaselineProfile)).not.toThrow();
+  expect(usBaselineProfile.calibration.sourceSha).toMatch(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u);
+  const historicalProfileBytes = historicalArtifact("provisional-models-us.json");
+  const historicalProfile = JSON.parse(historicalProfileBytes);
+  const historicalContract = providerContractEvidence(
+    historicalProfile.upstreamProviderIdentity,
+    historicalProfile.upstreamProviderRoute,
+    new Map(historicalProfile.modelPriceBounds.map((bound: {
+      model: string; inputMicrosPerMillionTokens: number; outputMicrosPerMillionTokens: number;
+    }) => [bound.model, bound])),
+    historicalProfile.generatorChain,
+    historicalProfile.scorerChain,
+  );
+  expect(usBaselineProfile.screeningProfileSha256).toBe(createHash("sha256").update(historicalProfileBytes).digest("hex"));
+  expect(usBaselineProfile.calibration.providerContractSha256).toBe(providerContractSha256(historicalContract));
+  expect(usBaselineProfile.screeningProfileSha256).not.toBe(us.sha256);
+  expect(usBaselineProfile.upstreamProviderIdentity).toBe("Azure");
+  const attestation = JSON.parse(attestationBytes);
+  expect(attestation.mediaType).toBe("application/vnd.dev.sigstore.bundle.v0.3+json");
+  expect(attestation.dsseEnvelope).toBeDefined();
+  expect(attestation.verificationMaterial).toBeDefined();
+  expect(attestation.dsseEnvelope.payloadType).toBe("application/vnd.in-toto+json");
+  const statement = JSON.parse(Buffer.from(attestation.dsseEnvelope.payload, "base64").toString("utf8"));
+  expect(statement.predicateType).toBe("https://slsa.dev/provenance/v1");
+  expect(statement.subject).toContainEqual({
+    name: "baseline-us.json",
+    digest: { sha256: createHash("sha256").update(usBytes).digest("hex") },
+  });
+  expect(statement.predicate.buildDefinition.externalParameters.workflow).toEqual({
+    ref: "refs/heads/main",
+    repository: "https://github.com/postil-dev/postil-cli",
+    path: ".github/workflows/benchmark-calibration.yml",
+  });
+  expect(statement.predicate.buildDefinition.resolvedDependencies).toContainEqual({
+    uri: "git+https://github.com/postil-dev/postil-cli@refs/heads/main",
+    digest: { gitCommit: usBaselineProfile.calibration.sourceSha },
+  });
+  expect(await readFile(resolve(root, "provisional-models.json"), "utf8")).toBe(await readFile(resolve(root, "provisional-models-eu.json"), "utf8"));
+  expect(usBaseline.corpus.fixtureCorpusSha256).toBe(euBaseline.corpus.fixtureCorpusSha256);
+  expect(usBaseline.corpus.evaluatorSha256).not.toBe(euBaseline.corpus.evaluatorSha256);
+  expect(usBaseline.corpus.evaluatorSha256).not.toBe(await evaluatorSourceSha256());
+  expect(eu.upstreamProviderRoute).toBe("azure/eu");
+  expect(us.upstreamProviderRoute).toBe("azure/us");
+  for (const profile of [us, eu]) {
+    expect(profile.providerContract.dataCollection).toBe("deny");
+    expect(profile.providerContract.zeroDataRetention).toBe(true);
+    expect(profile.providerContract.allowFallbacks).toBe(false);
+  }
+  expect(us.sha256).not.toBe(eu.sha256);
+  expect(us.providerContractSha256).not.toBe(eu.providerContractSha256);
+  expect(us.providerContract).toEqual({
+    ...eu.providerContract,
+    upstreamProviderRoute: "azure/us",
+  });
 });
 
 const PROVIDER_CONTRACT: ProviderContractEvidence = {
@@ -191,11 +313,38 @@ function fakeReport(options: FakeReportOptions = {}): LiveReportForComparison {
   };
 }
 
+test("comparison CLI rejects preserved EU evidence for the current evaluator", async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "postil-stale-baseline-"));
+  try {
+    const paths = await Promise.all(Array.from({ length: 1 }, async (_, index) => {
+      const report = await inputBoundReport();
+      const path = resolve(directory, `report-${index}.json`);
+      await writeFile(path, JSON.stringify(report));
+      return { path, runId: report.summary.runId };
+    }));
+    const child = Bun.spawn([
+      process.execPath, "--no-env-file", resolve(import.meta.dir, "compare-baseline.ts"),
+      "--binary", process.execPath,
+      "--baseline", resolve(import.meta.dir, "..", "baseline.json"),
+      "--screen-profile", resolve(import.meta.dir, "..", "..", "provisional-models.json"),
+      ...paths.flatMap(({ path, runId }) => ["--expected-run-id", runId, "--result", path]),
+    ], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+    const [exitCode, stderr] = await Promise.all([
+      child.exited, new Response(child.stderr).text(), new Response(child.stdout).text(),
+    ]);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("FIXTURE CORPUS MISMATCH");
+    expect(stderr).toContain("evaluator source than the recorded baseline");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 function cloneReport(report: LiveReportForComparison): LiveReportForComparison {
   return structuredClone(report);
 }
 
-async function inputBoundReport(): Promise<LiveReportForComparison> {
+async function inputBoundReport(screeningProfilePath = resolve(import.meta.dir, "..", "..", "provisional-models.json")): Promise<LiveReportForComparison> {
   const report = fakeReport();
   const parsedCases = cases.map((input) => benchmarkCase.parse(input));
   let detected = 0;
@@ -219,13 +368,13 @@ async function inputBoundReport(): Promise<LiveReportForComparison> {
       exitCode: caseDetected && finding?.severity === "error" ? 1 : 0,
     };
   });
-  const screeningProfilePath = resolve(import.meta.dir, "..", "..", "provisional-models.json");
   const [binary, evaluatorSha256, profile] = await Promise.all([
     readFile(process.execPath),
     evaluatorSourceSha256(),
     screeningProfileMetadata(screeningProfilePath),
   ]);
   Object.assign(report.summary, {
+    model: profile.providerContract.modelPriceBounds.find(bound => bound.roles.includes("generator"))!.model,
     binarySha256: createHash("sha256").update(binary).digest("hex"),
     fixtureCorpusSha256: createHash("sha256")
       .update(JSON.stringify(parsedCases))
@@ -509,6 +658,77 @@ function fakeReleaseCohort(reports: readonly LiveReportForComparison[]): {
     expectedRunIds: slots.map((slot) => slot.runId),
   };
 }
+
+test("recording replaces a populated historical baseline only after complete current-input cohort verification", async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "postil-populated-record-"));
+  try {
+    const profilePath = resolve(import.meta.dir, "../..", "provisional-models-us.json");
+    const original = await inputBoundReport(profilePath);
+    const reports = Array.from({ length: 10 }, (_, index) => {
+      const report = cloneReport(original);
+      report.summary.runId = `recalibration-${index + 1}`;
+      report.summary.ranAt = `2026-08-25T00:10:0${index}.000Z`;
+      report.summary.providerGenerationIds = [`gen-recalibration-${index + 1}`];
+      return report;
+    });
+    const cohort = fakeReleaseCohort(reports);
+    for (const field of ["binarySha256", "evaluatorSha256", "fixtureCorpusSha256", "screeningProfileSha256", "providerContractSha256"] as const) {
+      cohort.manifest[field] = original.summary[field];
+    }
+    const manifestBytes = JSON.stringify(cohort.manifest);
+    const manifestPath = resolve(directory, "cohort.json");
+    await writeFile(manifestPath, manifestBytes);
+    const baselinePath = resolve(directory, "baseline.json");
+    const historical = historicalArtifact("bench/baseline-us.json");
+    await writeFile(baselinePath, historical);
+    const arguments_: string[] = [];
+    for (const [index, report] of reports.entries()) {
+      const reportPath = resolve(directory, `report-${index}.json`);
+      const receiptPath = resolve(directory, `receipt-${index}.json`);
+      cohort.receipts[index]!.receipt.manifestSha256 = sha256(manifestBytes);
+      await writeFile(reportPath, JSON.stringify(report));
+      await writeFile(receiptPath, JSON.stringify(cohort.receipts[index]!.receipt));
+      arguments_.push("--expected-run-id", report.summary.runId, "--result", reportPath, "--receipt", receiptPath);
+    }
+    const run = async () => {
+      const execution = cohort.manifest.execution;
+      const child = Bun.spawn([
+        process.execPath, "--no-env-file", resolve(import.meta.dir, "compare-baseline.ts"),
+        "--binary", process.execPath, "--baseline", baselinePath, "--screen-profile", profilePath,
+        "--cohort-manifest", manifestPath, ...arguments_, "--record",
+      ], { stdout: "pipe", stderr: "pipe", timeout: 10_000, env: {
+        GITHUB_REPOSITORY: execution.repository, GITHUB_SHA: execution.sourceSha,
+        GITHUB_REF: execution.sourceRef, GITHUB_RUN_ID: execution.runId, GITHUB_RUN_ATTEMPT: execution.runAttempt,
+      } });
+      const [code, stdout, stderr] = await Promise.all([
+        child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+      ]);
+      return { code, output: stdout + stderr };
+    };
+    const receiptPath = resolve(directory, "receipt-9.json");
+    const receiptBytes = await readFile(receiptPath);
+    await writeFile(receiptPath, JSON.stringify({ ...cohort.receipts[9]!.receipt, state: "failed", exitCode: 1 }));
+    expect((await run()).code).not.toBe(0);
+    expect(await readFile(baselinePath, "utf8")).toBe(historical);
+    await writeFile(receiptPath, receiptBytes);
+    const recorded = await run();
+    expect(recorded.code).toBe(0);
+    expect(recorded.output).toContain("Recorded baseline");
+    const baseline = parseBaselineFile(JSON.parse(await readFile(baselinePath, "utf8")));
+    expect(baseline.corpus.evaluatorSha256).toBe(original.summary.evaluatorSha256);
+    expect(baseline.corpus.fixtureCorpusSha256).toBe(original.summary.fixtureCorpusSha256);
+    const profile = baseline.profiles[original.summary.model]!;
+    expect(profile.populated).toBe(true);
+    if (!isCalibratedBaselineProfile(profile)) throw new Error("recorded calibration is missing");
+    expect(profile.calibration.reportCount).toBe(10);
+    expect(profile.calibration.sourceSha).toBe(cohort.manifest.execution.sourceSha);
+    for (const [name, prior] of Object.entries(JSON.parse(historical).profiles)) {
+      if (name !== original.summary.model) expect(baseline.profiles[name]).toEqual(prior);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 describe("predeclared cohort evidence", () => {
   test("accepts every completed immutable slot", () => {
@@ -910,6 +1130,28 @@ describe("three-report aggregation compatibility", () => {
     expect(comparison.ok).toBe(true);
     expect(formatComparisonTable(comparison.rows)).toContain(
       "Outside its usual range, but not blocking",
+    );
+  });
+
+  test("valid US reports cannot qualify against an EU calibration", async () => {
+    const us = await screeningProfileMetadata(
+      resolve(import.meta.dir, "..", "..", "provisional-models-us.json"),
+    );
+    const reports = Array.from({ length: 5 }, () => {
+      const report = fakeReport();
+      Object.assign(report.summary, {
+        model: us.providerContract.modelPriceBounds.find(bound => bound.roles.includes("generator"))!.model,
+        screeningProfileSha256: us.sha256,
+        upstreamProviderRoute: us.upstreamProviderRoute,
+        providerContract: us.providerContract,
+        providerContractSha256: us.providerContractSha256,
+      });
+      expect(() => assertValidReleaseReport(report)).not.toThrow();
+      return report;
+    });
+    const observed = aggregateObservedMetrics(reports);
+    expect(() => compareMetrics(populatedBaseline, observed)).toThrow(
+      "baseline calibration execution identity does not match the candidate cohort",
     );
   });
 

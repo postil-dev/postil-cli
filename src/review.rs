@@ -42,6 +42,8 @@ macro_rules! notice {
 // factors leaves fixed room for the system prompt and request shape across
 // OpenAI-compatible and native Anthropic providers.
 pub(crate) const MAX_REVIEW_BATCH_BYTES: usize = crate::llm::MAX_PROVIDER_REQUEST_BYTES / 8;
+/// Bound on the complete-change context repeated in each incremental request.
+const MAX_PULL_REQUEST_CONTEXT_BYTES: usize = 24 * 1024;
 #[cfg(test)]
 pub(crate) const MAX_HOSTED_REVIEW_BATCH_BYTES: usize = MAX_REVIEW_BATCH_BYTES;
 pub(crate) const MAX_REVIEW_MANIFEST_BYTES: usize = 24_000;
@@ -68,9 +70,9 @@ pub(crate) const HOSTED_LLM_TOTAL_TIMEOUT_SECS: u64 = 540;
 /// operation. Hosted review generation applies the shorter operation slot
 /// below across the primary attempt, retries, and correction call together.
 pub(crate) const HOSTED_LLM_REQUEST_TIMEOUT_SECS: u64 = 240;
-/// Every hosted review-model operation, including retries and correction, is
-/// bounded by this slot. Admission prices complete batch waves and sequential
-/// cascades against the review-phase deadline.
+/// Default hosted review-model slot before preflight. Admission divides the
+/// remaining phase budget across complete batch waves and sequential cascades;
+/// each operation shares its assigned slot with retries and correction.
 pub(crate) const LARGE_DIFF_LLM_REQUEST_TIMEOUT_SECS: u64 = 60;
 pub(crate) const HOSTED_LLM_REVIEW_TIMEOUT_SECS: u64 = 420;
 pub(crate) const HOSTED_REVIEW_SCHEDULING_RESERVE_SECS: u64 = 30;
@@ -400,6 +402,7 @@ pub struct ReviewArgs {
     pub staged: bool,
     pub base: Option<String>,
     pub diff_file: Option<PathBuf>,
+    pub pull_request_diff_file: Option<PathBuf>,
     pub check_run_id: Option<String>,
     pub gate_check_run_id: Option<String>,
     pub since_sha: Option<String>,
@@ -449,6 +452,8 @@ struct ReviewInput<'a> {
     force_model: bool,
     llm_budget_started_at: Option<Instant>,
     repository_source: RepositorySource<'a>,
+    /// Complete pull-request diff that frames an incremental review.
+    pull_request_diff: Option<&'a diff::DiffSnapshot>,
 }
 
 struct RemoteReviewInput<'a> {
@@ -757,6 +762,11 @@ async fn run_local(args: &ReviewArgs, cfg: &Config, repo_root: &Path) -> Result<
         crate::progress::notice(format_args!("postil: {warning}"));
     }
     let local_snapshot = local::acquire(&selection.source, head_sha.as_deref(), repo_root).await?;
+    let pull_request_diff = args
+        .pull_request_diff_file
+        .as_deref()
+        .map(diff::DiffSnapshot::from_path)
+        .transpose()?;
     let baseline = load_baseline(args)?;
     let touched_carried_error = cfg.enabled
         && args.since_sha.is_some()
@@ -804,6 +814,7 @@ async fn run_local(args: &ReviewArgs, cfg: &Config, repo_root: &Path) -> Result<
                 } else {
                     RepositorySource::Unavailable
                 },
+                pull_request_diff: pull_request_diff.as_ref(),
             },
         )
         .await
@@ -1265,6 +1276,30 @@ async fn remote_review<F: Forge>(
     };
     let publication_diff = matches!(scope, filter::ReconcileScope::Full { .. })
         .then(|| diff::parse(diff_snapshot.as_str()));
+    // An incremental review judges the pushed commits against the complete
+    // change. The context is advisory, so an unavailable diff keeps the review.
+    let pull_request_diff = if matches!(scope, filter::ReconcileScope::Incremental { .. })
+        && !diff_snapshot.as_str().trim().is_empty()
+    {
+        match run_with_hosted_budget(
+            Some(review_started),
+            full_diff_timeout_secs(meta),
+            forge.fetch_diff(meta),
+            "fetching complete pull-request context diff",
+        )
+        .await
+        {
+            Ok(complete) => Some(complete),
+            Err(error) => {
+                eprintln!(
+                    "postil: complete pull-request context is unavailable ({error:#}); reviewing the increment without it"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let envelope = review_diff(
         cfg,
         args,
@@ -1279,6 +1314,7 @@ async fn remote_review<F: Forge>(
             force_model,
             llm_budget_started_at: Some(review_started),
             repository_source,
+            pull_request_diff: pull_request_diff.as_ref(),
         },
     )
     .await?;
@@ -1356,11 +1392,84 @@ fn generate_finding_ids(findings: &mut [Finding], head_sha: Option<&str>) {
     }
 }
 
+/// A publication identity has one lifecycle state. Active evidence takes
+/// precedence over retirement of another adjudication candidate for that ID.
+fn reconcile_finding_identities(
+    cfg: &Config,
+    head_sha: Option<&str>,
+    findings: &mut Vec<Finding>,
+    resolved: &mut Vec<Finding>,
+    suppressed: &mut Vec<SuppressedFinding>,
+) -> usize {
+    generate_finding_ids(findings, head_sha);
+    generate_finding_ids(resolved, head_sha);
+    for entry in suppressed.iter_mut() {
+        generate_finding_ids(std::slice::from_mut(&mut entry.finding), head_sha);
+    }
+    let blocking_kinds = cfg
+        .block_on_kinds
+        .iter()
+        .map(|kind| kind.as_str().to_string())
+        .collect::<Vec<_>>();
+    let priority = |finding: &Finding| {
+        (
+            crate::envelope::finding_blocks_gate(
+                finding,
+                cfg.gate_fail_on.as_str(),
+                &blocking_kinds,
+                finding.path == crate::envelope::PROVIDER_PATH
+                    && cfg.gate_on_error == OnError::Advisory,
+            ),
+            !finding.machine_claim_deferred,
+            finding.severity,
+        )
+    };
+    let mut positions = HashMap::<String, usize>::new();
+    let mut active = Vec::<Finding>::new();
+    for finding in findings.drain(..) {
+        if let Some(id) = finding.id.as_ref() {
+            if let Some(&position) = positions.get(id) {
+                let previous = &active[position];
+                // Keep an intact candidate, including its evidence and scorer
+                // provenance. Selecting by severity alone can erase a kind
+                // blocker or promote a deferred machine claim.
+                let order = priority(&finding)
+                    .cmp(&priority(previous))
+                    .then(finding.confidence.total_cmp(&previous.confidence))
+                    .then_with(|| filter::is_carried(previous).cmp(&filter::is_carried(&finding)));
+                if order.is_gt() {
+                    active[position] = finding;
+                }
+                continue;
+            }
+            positions.insert(id.clone(), active.len());
+        }
+        active.push(finding);
+    }
+    *findings = active;
+    let mut seen = positions
+        .into_keys()
+        .collect::<std::collections::HashSet<_>>();
+    // Adjudication emits a suppression alongside each retired baseline.
+    // Retain the resolution for its thread lifecycle and count it only there.
+    resolved.retain(|finding| finding.id.as_ref().is_none_or(|id| seen.insert(id.clone())));
+    let previous_suppressed = suppressed.len();
+    suppressed.retain(|entry| {
+        entry
+            .finding
+            .id
+            .as_ref()
+            .is_none_or(|id| seen.insert(id.clone()))
+    });
+    previous_suppressed - suppressed.len()
+}
+
 fn scorer_inputs(
     finding_batches: &[String],
     evidence_corpus: &[String],
     findings: &[Finding],
     total_evidence_budget: usize,
+    scopes: &[Option<crate::adjudication::ValidatedScope>],
 ) -> Vec<prompt::ScorerPromptFinding> {
     let per_finding_budget = total_evidence_budget / findings.len().max(1);
     let local_budget = per_finding_budget.min(8_000) / 3;
@@ -1395,6 +1504,10 @@ fn scorer_inputs(
                 related_budget,
             );
             prompt::ScorerPromptFinding {
+                scope_evidence: scopes
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|scope| serde_json::to_value(scope).expect("validated scope serializes")),
                 index,
                 path: prompt::sanitize_scorer_input(&finding.path),
                 line: finding.line,
@@ -1412,6 +1525,19 @@ fn scorer_inputs(
             }
         })
         .collect()
+}
+
+fn scorer_covers_refutation_recovery(
+    pending: &[usize],
+    inputs: &[prompt::ScorerPromptFinding],
+    scores: &[FindingScore],
+) -> bool {
+    pending.iter().all(|index| {
+        inputs
+            .get(*index)
+            .is_some_and(|input| input.index == *index)
+            && scores.iter().any(|score| score.index == *index)
+    })
 }
 
 fn apply_scorer_scores(cfg: &Config, findings: &mut [Finding], scores: Vec<FindingScore>) -> u32 {
@@ -1448,6 +1574,43 @@ fn apply_scorer_scores(cfg: &Config, findings: &mut [Finding], scores: Vec<Findi
         }
     }
     disagreements
+}
+
+fn scorer_supports_scope_exclusions(
+    cfg: &Config,
+    pending: &[usize],
+    scores: &[FindingScore],
+    accounting_complete: bool,
+) -> bool {
+    pending.is_empty()
+        || (accounting_complete
+            && pending.iter().all(|index| {
+                scores
+                    .iter()
+                    .find(|score| score.index == *index)
+                    .is_some_and(|score| score.confidence < cfg.min_confidence)
+            }))
+}
+
+fn suppress_scope_exclusions(
+    findings: &mut Vec<Finding>,
+    pending: &mut Vec<usize>,
+) -> Vec<crate::envelope::SuppressedFinding> {
+    let mut suppressed = Vec::new();
+    let mut index = 0;
+    findings.retain(|finding| {
+        let exclude = pending.contains(&index);
+        index += 1;
+        if exclude {
+            suppressed.push(crate::envelope::SuppressedFinding {
+                finding: finding.clone(),
+                reason: crate::envelope::SuppressionReason::NonActionable,
+            });
+        }
+        !exclude
+    });
+    pending.clear();
+    suppressed
 }
 
 fn suppress_below_min_confidence(
@@ -1509,6 +1672,8 @@ struct ReviewBatchPromptContext<'a> {
     content_policy_active: bool,
     bounded_selection: bool,
     multiple: bool,
+    feedback: Option<&'a crate::review_feedback::ReviewFeedback>,
+    change_context: Option<&'a str>,
 }
 
 const BOUNDED_SOURCE_BATCH_CONTEXT: &str = "This source batch is one bounded view of a larger diff. Review only supplied evidence; do not claim examination of omitted lines. Other boundary, risk, and synthesis batches are reviewed separately.\n\n";
@@ -1547,8 +1712,14 @@ fn review_batch_prompt(
         },
         incremental: context.incremental,
         content_policy: first && context.content_policy_active,
+        change_context: context.change_context,
     };
-    let mut user = prompt::user_prompt(&prompt_context, &annotated, context.max_findings);
+    let mut user = prompt::user_prompt_with_feedback(
+        &prompt_context,
+        &annotated,
+        context.max_findings,
+        context.feedback,
+    );
     if exact_semantic {
         user.push_str(
             "\n\nThis bounded semantic proof batch contains exact low-risk hunk evidence. Each credited hunk retains its repository path, stable identity, and a non-empty added line. Cite only the exact numbered path and line displayed in this request.",
@@ -1588,6 +1759,7 @@ impl ReviewBatchBudgets {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serialized_review_batch_budget_for_shape(
     cfg: &Config,
     max_findings: usize,
@@ -1596,9 +1768,11 @@ fn serialized_review_batch_budget_for_shape(
     context: &PrContext<'_>,
     batch_context: &str,
     suffix: &str,
+    feedback: Option<&crate::review_feedback::ReviewFeedback>,
 ) -> Result<usize> {
     let review_output_tokens = crate::llm::REVIEW_MAX_OUTPUT_TOKENS as usize;
-    let mut admission_user = prompt::user_prompt(context, batch_context, max_findings);
+    let mut admission_user =
+        prompt::user_prompt_with_feedback(context, batch_context, max_findings, feedback);
     admission_user.push_str(suffix);
     models
         .iter()
@@ -1634,6 +1808,7 @@ fn serialized_review_batch_budgets(
     models: &[String],
     system: &str,
     context: &PrContext<'_>,
+    feedback: Option<&crate::review_feedback::ReviewFeedback>,
 ) -> Result<ReviewBatchBudgets> {
     Ok(ReviewBatchBudgets {
         source: serialized_review_batch_budget_for_shape(
@@ -1644,6 +1819,7 @@ fn serialized_review_batch_budgets(
             context,
             BOUNDED_SOURCE_BATCH_CONTEXT,
             MULTIPLE_BATCH_CONTEXT,
+            feedback,
         )?,
         synthesis: serialized_review_batch_budget_for_shape(
             cfg,
@@ -1653,6 +1829,7 @@ fn serialized_review_batch_budgets(
             context,
             BOUNDED_SYNTHESIS_BATCH_CONTEXT,
             SYNTHESIS_BATCH_CONTEXT,
+            feedback,
         )?,
     })
 }
@@ -1682,12 +1859,22 @@ async fn review_diff_at(
         force_model,
         llm_budget_started_at,
         repository_source,
+        pull_request_diff,
     } = input;
+    let feedback =
+        crate::review_feedback::ReviewFeedback::from_env(repo, args.pr, head_sha.as_deref())?;
     let review_started = std::time::Instant::now();
     let mut prepared = diff::prepare_review_with_ignore(diff_snapshot, &cfg.ignore)?;
     let input_incomplete = prepared.reserved_anchor;
     let mut index = std::mem::take(&mut prepared.index);
     let incremental = matches!(scope, filter::ReconcileScope::Incremental { .. });
+    let change_context_views = pull_request_diff
+        .filter(|_| incremental)
+        .map(|complete| {
+            diff::pull_request_context_views(complete.as_str(), MAX_PULL_REQUEST_CONTEXT_BYTES)
+        })
+        .unwrap_or_default();
+    let mut change_context = None;
     let baseline_adjudication_reserve = baseline_adjudication_reserve(&baseline, &index, scope);
 
     // When content policy is active, render the PR title/description as a
@@ -1784,20 +1971,52 @@ async fn review_diff_at(
             // Admission serializes the complete request builder used for provider
             // contact. Remaining UTF-8 batch bytes conservatively upper-bound
             // input tokens without relying on a provider-specific tokenizer.
-            let admission_context = PrContext {
-                repo,
-                title: meta.map(|value| value.title.as_str()),
-                body: meta.map(|value| value.body.as_str()),
-                incremental,
-                content_policy: content_policy_active,
-            };
-            serialized_review_batch_budgets(
-                cfg,
-                generator_max_findings,
-                &chain[..active_model_count],
-                &system,
-                &admission_context,
-            )?
+            // Complete-change context degrades from the raw diff to a
+            // manifest, then to none, before it can make a review unusable.
+            let mut admitted = None;
+            for view in change_context_views
+                .iter()
+                .map(|view| Some(view.as_str()))
+                .chain(std::iter::once(None))
+            {
+                let admission_context = PrContext {
+                    repo,
+                    title: meta.map(|value| value.title.as_str()),
+                    body: meta.map(|value| value.body.as_str()),
+                    incremental,
+                    content_policy: content_policy_active,
+                    change_context: view,
+                };
+                let budgets = serialized_review_batch_budgets(
+                    cfg,
+                    generator_max_findings,
+                    &chain[..active_model_count],
+                    &system,
+                    &admission_context,
+                    feedback.as_ref(),
+                )?;
+                if view.is_none() || review_batch_budgets_are_usable(budgets) {
+                    admitted = Some((view, budgets));
+                    break;
+                }
+            }
+            let (view, budgets) = admitted.expect("context-free admission is always evaluated");
+            change_context = view;
+            if !change_context_views.is_empty() {
+                eprintln!(
+                    "postil: incremental review context={} bytes={}",
+                    match view {
+                        None => "omitted",
+                        Some(view)
+                            if Some(view) == change_context_views.first().map(String::as_str)
+                                && change_context_views.len() > 1 =>
+                            "complete-diff",
+                        Some(_) => "changed-file-summary",
+                    },
+                    view.map_or(0, str::len),
+                );
+            }
+            budgets
         };
         let invalid_input = if let Some(invalid_input) = preliminary_invalid_input {
             Some(invalid_input)
@@ -1829,22 +2048,33 @@ async fn review_diff_at(
             } else {
                 MAX_LARGE_DIFF_SELECTED_BATCHES
             };
-            let mut batches = diff::spool_model_batches_with_synthesis_budget(
+            let mut batches = diff::spool_model_batches_for_review(
                 &mut prepared,
                 batch_budgets.source,
                 batch_budgets.synthesis,
                 MAX_REVIEW_MANIFEST_BYTES.min(batch_budgets.source / 3),
                 force_model || pr_desc_lines > 0,
                 large_diff_selected_limit,
+                args.bounded,
             )?;
             index.add_change_metadata(batches.metadata_count);
             if batches.count == 0 {
                 model_used = "none (empty diff)".to_string();
                 review_trust = filter::ReviewTrust::Exhaustive;
             } else {
-                let large_diff_receipt = (batches.count > large_diff_selected_limit)
+                let hosted_source_schedule = crate::config::hosted_runtime_mode()
+                    && !args.bounded
+                    && batches.source_count > MAX_HOSTED_SELECTED_BATCHES;
+                let mut large_diff_receipt = (batches.count > large_diff_selected_limit
+                    || hosted_source_schedule)
                     .then(|| batches.deterministic_bounded_receipt(large_diff_selected_limit))
                     .transpose()?;
+                if let Some(receipt) = &mut large_diff_receipt {
+                    receipt.plan_sha256 = crate::review_feedback::bind_plan_identity(
+                        receipt.plan_sha256.clone(),
+                        feedback.as_ref(),
+                    );
+                }
                 if let Some(receipt) = &large_diff_receipt {
                     eprintln!(
                         "postil: deterministic large-review plan={} direct_hunks={} semantic_hunks={} unreviewed_hunks={} selected_batches={}/{} concurrency={} request_timeout={}s review_budget={}s",
@@ -1904,7 +2134,10 @@ async fn review_diff_at(
                         } else {
                             let inventory = batches.durable_request_plan()?;
                             DurableReviewPlan::new(
-                                inventory.plan_sha256,
+                                crate::review_feedback::bind_plan_identity(
+                                    inventory.plan_sha256,
+                                    feedback.as_ref(),
+                                ),
                                 u32::try_from(inventory.direct_hunks)
                                     .context("direct hunk count exceeds durable plan range")?,
                                 0,
@@ -1966,6 +2199,8 @@ async fn review_diff_at(
                     content_policy_active,
                     bounded_selection: bounded_candidates.is_some() || deterministic_large_review,
                     multiple: planned_batch_count > 1,
+                    feedback: feedback.as_ref(),
+                    change_context,
                 };
                 if crate::config::hosted_runtime_mode() {
                     let preflight_ids = if let Some(receipt) = &large_diff_receipt {
@@ -2407,7 +2642,12 @@ async fn review_diff_at(
                             filter::ReviewTrust::Exhaustive
                         };
                         let mut kept = outcome.kept;
+                        let mut kept_scopes = Vec::new();
                         let mut preserved_baseline_publications = Vec::new();
+                        let mut pending_refutation_recovery = Vec::new();
+                        let mut pending_scope_exclusions = Vec::new();
+                        let mut staged_adjudication = None;
+                        let mut scorer_suppressions = Vec::new();
 
                         let resolution = crate::resolve::resolve_uncertainties(
                             cfg,
@@ -2471,6 +2711,9 @@ async fn review_diff_at(
                                 all_adjudication_candidates.len(),
                                 crate::adjudication::MAX_ADJUDICATION_CANDIDATES,
                             );
+                            let mut fallback_application = preserve_unadjudicated_findings(
+                                all_adjudication_candidates.clone(),
+                            );
                             let snapshot_id = crate::adjudication::reviewed_snapshot_identity(
                                 repository_revision.as_deref(),
                                 diff_snapshot.as_str(),
@@ -2508,12 +2751,13 @@ async fn review_diff_at(
                                 .expect("repository search receipt was just assigned");
                             let adjudication_system =
                                 crate::adjudication::system_prompt(current_utc_date);
-                            let adjudication_user = crate::adjudication::user_prompt(
+                            let adjudication_user = crate::adjudication::user_prompt_with_feedback(
                                 &snapshot_id,
                                 &all_adjudication_candidates,
                                 &candidate_ids,
                                 &mut diff_receipt,
                                 receipt,
+                                feedback.as_ref(),
                             );
                             let adjudicated = match adjudication_user {
                                 Ok(adjudication_user) => Some(
@@ -2524,6 +2768,20 @@ async fn review_diff_at(
                                             &adjudication_user,
                                             all_adjudication_candidates.len(),
                                             Duration::from_secs(FINDING_ADJUDICATION_TIMEOUT_SECS),
+                                            |results| {
+                                                apply_adjudication_results(
+                                                    &snapshot_id,
+                                                    &all_adjudication_candidates,
+                                                    &candidate_ids,
+                                                    results,
+                                                    diff_snapshot.as_str(),
+                                                    &diff_receipt,
+                                                    receipt,
+                                                    fresh_candidate_count,
+                                                    cfg,
+                                                    &index,
+                                                )
+                                            },
                                         )
                                         .await,
                                 ),
@@ -2539,7 +2797,6 @@ async fn review_diff_at(
                                     None
                                 }
                             };
-                            let mut lockfile_platform_policy_allowed = false;
                             let mut application = match adjudicated {
                                 Some(Ok(adjudicated)) => {
                                     add_usage(&mut usage, adjudicated.usage);
@@ -2547,39 +2804,22 @@ async fn review_diff_at(
                                     model_incidents.extend(adjudicated.model_incidents);
                                     usage_accounting_complete &=
                                         adjudicated.usage_accounting_complete;
-                                    match crate::adjudication::apply_results(
-                                        &snapshot_id,
-                                        all_adjudication_candidates.clone(),
-                                        candidate_ids.clone(),
-                                        adjudicated.results,
-                                        diff_snapshot.as_str(),
-                                        &diff_receipt,
-                                        receipt,
-                                    ) {
-                                        Ok(application) => {
-                                            lockfile_platform_policy_allowed = true;
-                                            application
-                                        }
-                                        Err(error) => {
-                                            adjudication_incomplete = true;
-                                            review_trust = filter::ReviewTrust::Failed;
-                                            eprintln!(
-                                                "postil: finding adjudication validation failed; preserving all generated findings: {error:#}"
-                                            );
-                                            model_incidents.push(ModelIncident {
-                                                phase: ModelIncidentPhase::Scorer,
-                                                category: ModelIncidentCategory::InvalidOutput,
-                                                recovered: false,
-                                                recovery: None,
-                                            });
-                                            adjudication_failure = Some(fail_closed_finding(
-                                                "finding adjudication output did not satisfy its admitted contract",
-                                            ));
-                                            preserve_unadjudicated_findings(
-                                                all_adjudication_candidates,
-                                            )
-                                        }
+                                    let application = adjudicated.application;
+                                    if !application.recovered_duplicate_indices.is_empty() {
+                                        eprintln!(
+                                            "postil: repaired {} non-confirmed adjudication duplicate reference(s) to unresolved; applying candidate publication policy",
+                                            application.recovered_duplicate_indices.len()
+                                        );
+                                        model_incidents.push(ModelIncident {
+                                            phase: ModelIncidentPhase::Scorer,
+                                            category: ModelIncidentCategory::InvalidOutput,
+                                            recovered: true,
+                                            recovery: Some(
+                                                crate::envelope::ModelIncidentRecovery::Repair,
+                                            ),
+                                        });
                                     }
+                                    application
                                 }
                                 Some(Err(error)) => {
                                     adjudication_incomplete = true;
@@ -2591,61 +2831,26 @@ async fn review_diff_at(
                                     model_usage.extend_from_slice(error.model_usage());
                                     model_incidents.extend_from_slice(error.model_incidents());
                                     usage_accounting_complete &= error.usage_accounting_complete();
-                                    adjudication_failure = Some(if error.is_provider() {
-                                        crate::envelope::provider_error_finding(
-                                            "finding adjudication did not complete",
-                                        )
-                                    } else {
-                                        fail_closed_finding(
-                                            "finding adjudication output did not satisfy its admitted contract",
-                                        )
-                                    });
+                                    adjudication_failure =
+                                        Some(adjudication_failure_finding(&error));
                                     preserve_unadjudicated_findings(all_adjudication_candidates)
                                 }
                                 None => {
                                     preserve_unadjudicated_findings(all_adjudication_candidates)
                                 }
                             };
-                            suppress_fresh_unresolved_repository_claims(
+                            promote_incomplete_adjudication_receipts(
                                 &mut application,
-                                fresh_candidate_count,
+                                &candidate_ids,
+                                &diff_receipt,
                             );
-                            if lockfile_platform_policy_allowed {
-                                suppress_fresh_lockfile_platform_claims(
-                                    &mut application,
-                                    fresh_candidate_count,
-                                    &index,
-                                );
-                            }
-                            for (candidate_index, finding) in application
-                                .kept_indices
-                                .iter()
-                                .copied()
-                                .zip(&mut application.kept)
-                            {
-                                let Some(candidate_id) = candidate_ids.get(candidate_index) else {
-                                    continue;
-                                };
-                                let receipt_incomplete = diff_receipt
-                                    .candidate_citations
-                                    .iter()
-                                    .find(|receipt| &receipt.candidate_id == candidate_id)
-                                    .is_none_or(|receipt| !receipt.queries_complete);
-                                if receipt_incomplete {
-                                    finding.severity = crate::envelope::Severity::Error;
-                                }
-                            }
+                            promote_incomplete_adjudication_receipts(
+                                &mut fallback_application,
+                                &candidate_ids,
+                                &diff_receipt,
+                            );
                             debug_assert!(application.kept_indices.iter().all(|index| *index
                                 < fresh_candidate_count + baseline_candidate_indices.len()));
-                            for candidate_index in &application.resolved_indices {
-                                let Some(baseline_offset) =
-                                    candidate_index.checked_sub(fresh_candidate_count)
-                                else {
-                                    continue;
-                                };
-                                let baseline_index = baseline_candidate_indices[baseline_offset];
-                                adjudication_resolved.push(baseline[baseline_index].clone());
-                            }
                             // A baseline finding leaves the ledger only through
                             // an adjudicator's explicit refutation or duplicate
                             // disposition. Deterministic evidence checks can
@@ -2669,51 +2874,99 @@ async fn review_diff_at(
                                     )
                                 });
                             }
-                            suppressed += application.suppressed.len() as u32;
-                            suppressed_findings.extend(application.suppressed);
                             kept.clear();
-                            for (candidate_index, finding) in
-                                application.kept_indices.into_iter().zip(application.kept)
+                            for (candidate_index, finding) in application
+                                .kept_indices
+                                .iter()
+                                .copied()
+                                .zip(&application.kept)
                             {
-                                if candidate_index >= fresh_candidate_count {
-                                    adjudication_preserved_baseline.push(finding.clone());
-                                    preserved_baseline_publications.push(finding);
-                                } else {
-                                    kept.push(finding);
+                                if candidate_index < fresh_candidate_count {
+                                    if application.scopes.get(&candidate_ids[candidate_index])
+                                        .is_some_and(|scope| scope.disposition == crate::adjudication::ScopeDisposition::PreExisting)
+                                    {
+                                        pending_scope_exclusions.push(kept.len());
+                                    }
+                                    if application
+                                        .invalid_refutation_indices
+                                        .contains(&candidate_index)
+                                    {
+                                        pending_refutation_recovery.push(kept.len());
+                                    }
+                                    kept.push(finding.clone());
+                                    kept_scopes.push(
+                                        application
+                                            .scopes
+                                            .get(&candidate_ids[candidate_index])
+                                            .cloned(),
+                                    );
                                 }
                             }
-                            if !baseline_candidate_indices.is_empty() {
-                                let removed = baseline_candidate_indices
-                                    .into_iter()
-                                    .collect::<std::collections::BTreeSet<_>>();
-                                baseline = baseline
-                                    .into_iter()
-                                    .enumerate()
-                                    .filter_map(|(index, finding)| {
-                                        (!removed.contains(&index)).then_some(finding)
-                                    })
-                                    .collect();
-                            }
+                            staged_adjudication = Some((
+                                application,
+                                baseline_candidate_indices,
+                                fallback_application,
+                            ));
+                        }
+                        if !cfg.scorer_enabled() && !adjudication_incomplete {
+                            // Local scoring is opt-in. An adjudication-only exclusion
+                            // carries no independent scorer identity or assessment.
+                            scorer_suppressions =
+                                suppress_scope_exclusions(&mut kept, &mut pending_scope_exclusions);
                         }
                         if !kept.is_empty() && cfg.scorer_enabled() && !adjudication_incomplete {
                             let scorer_system = prompt::scorer_system_prompt(cfg, current_utc_date);
+                            // The scorer sees the generator's complete-change view,
+                            // or the smaller summary, only while full evidence fits.
+                            let scorer_context = change_context
+                                .into_iter()
+                                .chain(change_context_views.last().map(String::as_str))
+                                .find_map(|view| {
+                                    let inputs = scorer_inputs(
+                                        &finding_contexts,
+                                        &scorer_evidence_corpus,
+                                        &kept,
+                                        MAX_SCORER_EVIDENCE_BYTES,
+                                        &kept_scopes,
+                                    );
+                                    let scorer_user = prompt::scorer_user_prompt_with_feedback(
+                                        &inputs,
+                                        Some(view),
+                                        feedback.as_ref(),
+                                    );
+                                    (scorer_system.len().saturating_add(scorer_user.len())
+                                        <= MAX_SCORER_PROMPT_BYTES)
+                                        .then_some((inputs, scorer_user))
+                                });
                             let mut evidence_budget = MAX_SCORER_EVIDENCE_BYTES;
-                            let (inputs, scorer_user) = loop {
-                                let inputs = scorer_inputs(
-                                    &finding_contexts,
-                                    &scorer_evidence_corpus,
-                                    &kept,
-                                    evidence_budget,
-                                );
-                                let scorer_user = prompt::scorer_user_prompt(&inputs);
-                                let prompt_bytes =
-                                    scorer_system.len().saturating_add(scorer_user.len());
-                                if prompt_bytes <= MAX_SCORER_PROMPT_BYTES || evidence_budget == 0 {
-                                    break (inputs, scorer_user);
+                            let (inputs, scorer_user) = if let Some(admitted) = scorer_context {
+                                admitted
+                            } else {
+                                loop {
+                                    let inputs = scorer_inputs(
+                                        &finding_contexts,
+                                        &scorer_evidence_corpus,
+                                        &kept,
+                                        evidence_budget,
+                                        &kept_scopes,
+                                    );
+                                    let scorer_user = prompt::scorer_user_prompt_with_feedback(
+                                        &inputs,
+                                        None,
+                                        feedback.as_ref(),
+                                    );
+                                    let prompt_bytes =
+                                        scorer_system.len().saturating_add(scorer_user.len());
+                                    if prompt_bytes <= MAX_SCORER_PROMPT_BYTES
+                                        || evidence_budget == 0
+                                    {
+                                        break (inputs, scorer_user);
+                                    }
+                                    let excess =
+                                        prompt_bytes.saturating_sub(MAX_SCORER_PROMPT_BYTES);
+                                    evidence_budget = evidence_budget
+                                        .saturating_sub(excess.max(evidence_budget / 4).max(1));
                                 }
-                                let excess = prompt_bytes.saturating_sub(MAX_SCORER_PROMPT_BYTES);
-                                evidence_budget = evidence_budget
-                                    .saturating_sub(excess.max(evidence_budget / 4).max(1));
                             };
                             if scorer_system.len().saturating_add(scorer_user.len())
                                 > MAX_SCORER_PROMPT_BYTES
@@ -2735,26 +2988,50 @@ async fn review_diff_at(
                                     .await;
                                 match scored {
                                     Ok(scored) => {
-                                        let disagreements =
-                                            apply_scorer_scores(cfg, &mut kept, scored.scores);
-                                        let scorer_suppressed =
-                                            suppress_below_min_confidence(cfg, &mut kept);
-                                        suppressed += scorer_suppressed.len() as u32;
-                                        suppressed_findings.extend(scorer_suppressed);
+                                        if scorer_covers_refutation_recovery(
+                                            &pending_refutation_recovery,
+                                            &inputs,
+                                            &scored.scores,
+                                        ) && scorer_supports_scope_exclusions(
+                                            cfg,
+                                            &pending_scope_exclusions,
+                                            &scored.scores,
+                                            usage_accounting_complete
+                                                && scored.usage_accounting_complete,
+                                        ) {
+                                            pending_refutation_recovery.clear();
+                                            let disagreements =
+                                                apply_scorer_scores(cfg, &mut kept, scored.scores);
+                                            scorer_suppressions = suppress_scope_exclusions(
+                                                &mut kept,
+                                                &mut pending_scope_exclusions,
+                                            );
+                                            scorer_suppressions.extend(
+                                                suppress_below_min_confidence(cfg, &mut kept),
+                                            );
+                                            scorer_disagreements = Some(disagreements);
+                                            sort_findings_for_display(&mut kept);
+                                        }
                                         scorer_model = Some(scored.model_used);
                                         add_usage(&mut usage, scored.usage);
                                         model_usage.extend(scored.model_usage);
                                         model_incidents.extend(scored.model_incidents);
                                         usage_accounting_complete &=
                                             scored.usage_accounting_complete;
-                                        scorer_disagreements = Some(disagreements);
-                                        sort_findings_for_display(&mut kept);
                                     }
                                     Err(e) => {
                                         let detail = format!("{e:#}");
-                                        eprintln!(
-                                            "postil: scorer failed open after all scorer models failed"
-                                        );
+                                        if pending_refutation_recovery.is_empty()
+                                            && pending_scope_exclusions.is_empty()
+                                        {
+                                            eprintln!(
+                                                "postil: scorer failed open after all scorer models failed"
+                                            );
+                                        } else {
+                                            eprintln!(
+                                                "postil: scorer failed before unsupported refutation recovery completed"
+                                            );
+                                        }
                                         let scorer_usage = e.usage();
                                         add_usage(&mut usage, scorer_usage);
                                         model_usage.extend_from_slice(e.model_usage());
@@ -2769,10 +3046,13 @@ async fn review_diff_at(
                                     }
                                 }
                             }
-                            if scorer_failure_blocks_hosted(
-                                crate::config::hosted_runtime_mode(),
-                                scorer_error.is_some(),
-                            ) {
+                            if pending_refutation_recovery.is_empty()
+                                && pending_scope_exclusions.is_empty()
+                                && scorer_failure_blocks_hosted(
+                                    crate::config::hosted_runtime_mode(),
+                                    scorer_error.is_some(),
+                                )
+                            {
                                 return Err(ReviewFailure {
                                     kind: scorer_failure_kind
                                         .unwrap_or(ReviewFailureKind::InvalidOutput),
@@ -2790,6 +3070,81 @@ async fn review_diff_at(
                                 }
                                 .into());
                             }
+                        }
+                        if !pending_refutation_recovery.is_empty()
+                            || !pending_scope_exclusions.is_empty()
+                        {
+                            if !pending_refutation_recovery.is_empty() {
+                                eprintln!(
+                                    "postil: unsupported refutation recovery requires complete validated scoring; preserving the invalid-output blocker"
+                                );
+                            } else {
+                                eprintln!(
+                                    "postil: scope exclusion requires complete supporting scoring; preserving the invalid-output blocker"
+                                );
+                            }
+                            review_trust = filter::ReviewTrust::Failed;
+                            model_incidents.push(ModelIncident {
+                                phase: ModelIncidentPhase::Scorer,
+                                category: ModelIncidentCategory::InvalidOutput,
+                                recovered: false,
+                                recovery: None,
+                            });
+                            adjudication_failure = Some(fail_closed_finding(
+                                "finding adjudication output did not satisfy its admitted contract",
+                            ));
+                        }
+                        if let Some((
+                            mut application,
+                            baseline_candidate_indices,
+                            fallback_application,
+                        )) = staged_adjudication
+                        {
+                            let fresh_candidate_count =
+                                fallback_application.kept.len() - baseline_candidate_indices.len();
+                            if !pending_refutation_recovery.is_empty()
+                                || !pending_scope_exclusions.is_empty()
+                            {
+                                application = fallback_application;
+                                kept = application.kept[..fresh_candidate_count].to_vec();
+                            }
+                            for candidate_index in &application.resolved_indices {
+                                let Some(baseline_offset) =
+                                    candidate_index.checked_sub(fresh_candidate_count)
+                                else {
+                                    continue;
+                                };
+                                let baseline_index = baseline_candidate_indices[baseline_offset];
+                                adjudication_resolved.push(baseline[baseline_index].clone());
+                            }
+                            suppressed += application.suppressed.len() as u32;
+                            suppressed_findings.extend(application.suppressed);
+                            for (candidate_index, finding) in
+                                application.kept_indices.into_iter().zip(application.kept)
+                            {
+                                if candidate_index >= fresh_candidate_count {
+                                    adjudication_preserved_baseline.push(finding.clone());
+                                    preserved_baseline_publications.push(finding);
+                                }
+                            }
+                            if !baseline_candidate_indices.is_empty() {
+                                let removed = baseline_candidate_indices
+                                    .into_iter()
+                                    .collect::<std::collections::BTreeSet<_>>();
+                                baseline = baseline
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter_map(|(index, finding)| {
+                                        (!removed.contains(&index)).then_some(finding)
+                                    })
+                                    .collect();
+                            }
+                        }
+                        if pending_refutation_recovery.is_empty()
+                            && pending_scope_exclusions.is_empty()
+                        {
+                            suppressed += scorer_suppressions.len() as u32;
+                            suppressed_findings.extend(scorer_suppressions);
                         }
                         kept.extend(preserved_baseline_publications);
                         sort_findings_for_display(&mut kept);
@@ -2919,6 +3274,18 @@ async fn review_diff_at(
         findings.push(failure);
     }
 
+    let mut resolved = rec.resolved;
+    resolved.extend(adjudication_resolved);
+    resolved.extend(machine_application.resolved);
+    let removed_suppressions = reconcile_finding_identities(
+        cfg,
+        head_sha.as_deref(),
+        &mut findings,
+        &mut resolved,
+        &mut suppressed_findings,
+    );
+    suppressed = suppressed.saturating_sub(removed_suppressions as u32);
+
     for finding in findings
         .iter()
         .filter(|finding| crate::envelope::is_ephemeral_anchor(&finding.path))
@@ -2962,13 +3329,7 @@ async fn review_diff_at(
     counts.ungrounded = ungrounded;
     let buckets = Envelope::buckets_of(&findings);
 
-    // Generate stable IDs for findings
-    generate_finding_ids(&mut findings, head_sha.as_deref());
     model_usage.sort_by_key(|entry| entry.call_ordinal.unwrap_or(u32::MAX));
-
-    let mut resolved = rec.resolved;
-    resolved.extend(adjudication_resolved);
-    resolved.extend(machine_application.resolved);
 
     Ok(Envelope {
         version: 1,
@@ -3512,13 +3873,91 @@ fn ungrounded_findings_failure(count: u32) -> Finding {
     ))
 }
 
+fn promote_incomplete_adjudication_receipts(
+    application: &mut crate::adjudication::AdjudicationApplication,
+    candidate_ids: &[String],
+    receipt: &crate::adjudication::DiffCorpusReceipt,
+) {
+    for (candidate_index, finding) in application
+        .kept_indices
+        .iter()
+        .copied()
+        .zip(&mut application.kept)
+    {
+        let Some(candidate_id) = candidate_ids.get(candidate_index) else {
+            continue;
+        };
+        let receipt_incomplete = receipt
+            .candidate_citations
+            .iter()
+            .find(|receipt| &receipt.candidate_id == candidate_id)
+            .is_none_or(|receipt| !receipt.queries_complete);
+        if receipt_incomplete {
+            finding.severity = crate::envelope::Severity::Error;
+        }
+    }
+}
+
+pub(crate) fn adjudication_failure_finding(error: &crate::llm::ModelError) -> Finding {
+    if classify_exhausted_scorer_failure(error.model_incidents(), error.is_provider())
+        == ReviewFailureKind::Provider
+    {
+        crate::envelope::provider_error_finding("finding adjudication did not complete")
+    } else {
+        fail_closed_finding("finding adjudication output did not satisfy its admitted contract")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_adjudication_results(
+    snapshot_id: &str,
+    candidates: &[Finding],
+    candidate_ids: &[String],
+    results: Vec<crate::adjudication::AdjudicationResult>,
+    corpus: &str,
+    diff_receipt: &crate::adjudication::DiffCorpusReceipt,
+    receipt: &crate::envelope::RepositorySearchReceipt,
+    fresh_candidate_count: usize,
+    cfg: &Config,
+    index: &diff::DiffIndex,
+) -> Result<crate::adjudication::AdjudicationApplication> {
+    crate::adjudication::apply_results(
+        snapshot_id,
+        candidates.to_vec(),
+        candidate_ids.to_vec(),
+        results,
+        corpus,
+        diff_receipt,
+        receipt,
+    )
+    .and_then(|mut application| {
+        suppress_fresh_unresolved_repository_claims(&mut application, fresh_candidate_count);
+        suppress_fresh_lockfile_platform_claims(&mut application, fresh_candidate_count, index);
+        anyhow::ensure!(
+            application
+                .invalid_refutation_indices
+                .iter()
+                .all(|candidate_index| {
+                    cfg.scorer_enabled()
+                        && *candidate_index < fresh_candidate_count
+                        && application.kept_indices.contains(candidate_index)
+                }),
+            crate::adjudication::AdjudicationViolation::ContradictoryRefutation
+        );
+        Ok(application)
+    })
+}
+
 fn preserve_unadjudicated_findings(
     findings: Vec<Finding>,
 ) -> crate::adjudication::AdjudicationApplication {
     crate::adjudication::AdjudicationApplication {
+        scopes: Default::default(),
         kept_indices: (0..findings.len()).collect(),
         kept: findings,
         unresolved_indices: Vec::new(),
+        invalid_refutation_indices: Vec::new(),
+        recovered_duplicate_indices: Vec::new(),
         resolved_indices: Vec::new(),
         suppressed: Vec::new(),
     }
@@ -3858,6 +4297,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refutation_recovery_requires_scores_for_every_pending_input() {
+        let findings = vec![finding("a.rs", 1, "first"), finding("b.rs", 2, "second")];
+        let inputs = scorer_inputs(&[], &[], &findings, 0, &[]);
+        let score = |index| FindingScore {
+            index,
+            confidence: 0.99,
+            kind: crate::envelope::Kind::Risk,
+            reason: "The cited operation remains unsafe.".into(),
+        };
+        assert!(!scorer_covers_refutation_recovery(&[1], &inputs, &[]));
+        assert!(!scorer_covers_refutation_recovery(
+            &[1],
+            &inputs,
+            &[score(0)]
+        ));
+        assert!(!scorer_covers_refutation_recovery(
+            &[0, 1],
+            &inputs,
+            &[score(1)]
+        ));
+        assert!(!scorer_covers_refutation_recovery(
+            &[1],
+            &inputs[..1],
+            &[score(1)]
+        ));
+        assert!(scorer_covers_refutation_recovery(
+            &[1],
+            &inputs,
+            &[score(0), score(1)]
+        ));
+        assert!(scorer_covers_refutation_recovery(
+            &[0, 1],
+            &inputs,
+            &[score(0), score(1)]
+        ));
+    }
+
+    #[test]
+    fn pinned_local_cascade_preserves_source_coverage_within_the_request_limit() {
+        let cfg = Config {
+            model: "z-ai/glm-5.2".into(),
+            cascade: vec![
+                "google/gemini-3.8-flash".into(),
+                "moonshotai/kimi-k2.7-code".into(),
+            ],
+            ..Config::default()
+        };
+        let models = cfg.model_chain();
+        let system = prompt::system_prompt(
+            &cfg,
+            Date::from_calendar_date(2026, time::Month::August, 10).unwrap(),
+        );
+        let budgets = serialized_review_batch_budgets(
+            &cfg,
+            cfg.max_findings,
+            &models,
+            &system,
+            &PrContext {
+                repo: None,
+                title: None,
+                body: None,
+                incremental: false,
+                content_policy: false,
+                change_context: None,
+            },
+            None,
+        )
+        .unwrap()
+        .stabilized_for_rendering();
+        assert_eq!(budgets.source, MAX_REVIEW_BATCH_BYTES);
+        assert_eq!(budgets.synthesis, MAX_REVIEW_BATCH_BYTES);
+
+        let mut input = String::new();
+        for file in 0..8 {
+            input.push_str(&format!(
+                "diff --git a/src/file_{file}.rs b/src/file_{file}.rs\n--- a/src/file_{file}.rs\n+++ b/src/file_{file}.rs\n"
+            ));
+            for hunk in (file..105).step_by(8) {
+                input.push_str(&format!(
+                    "@@ -{},0 +{},20 @@\n",
+                    hunk * 50 + 1,
+                    hunk * 50 + 1
+                ));
+                for line in 0..20 {
+                    input.push_str(&format!(
+                        "+pub fn change_{hunk}_{line}() {{ enforce_policy({hunk}, {line}); }}\n"
+                    ));
+                }
+            }
+        }
+        let snapshot = diff::DiffSnapshot::from_bytes(input.as_bytes()).unwrap();
+        let mut prepared = diff::prepare_review(&snapshot).unwrap();
+        let mut batches = diff::spool_model_batches_with_synthesis_budget(
+            &mut prepared,
+            budgets.source,
+            budgets.synthesis,
+            MAX_REVIEW_MANIFEST_BYTES.min(budgets.source / 3),
+            false,
+            MAX_LARGE_DIFF_SELECTED_BATCHES,
+        )
+        .unwrap();
+        assert!(batches.count <= MAX_LARGE_DIFF_SELECTED_BATCHES);
+        let receipt = batches
+            .deterministic_bounded_receipt(MAX_LARGE_DIFF_SELECTED_BATCHES)
+            .unwrap();
+        assert_eq!(receipt.direct_hunks(), 105);
+        assert_eq!(receipt.unreviewed_hunks(), 0);
+    }
+
+    #[test]
     fn exact_serialized_shared_context_admits_local_and_ci_batch_edges() {
         let cfg = Config {
             model: "postil-bench/recorded".to_string(),
@@ -3881,14 +4430,21 @@ mod tests {
                     body: Some(""),
                     incremental: false,
                     content_policy: true,
+                    change_context: None,
                 },
+                None,
             )
             .unwrap()
         };
 
-        let local_edge = format!("Benchmark pull request{}", "x".repeat(13));
-        let ci_edge = format!("Benchmark pull request{}", "x".repeat(29));
-        let below_floor = format!("Benchmark pull request{}", "x".repeat(413));
+        let title = "Benchmark pull request";
+        let padding = batch_budgets_for_title(title)
+            .synthesis
+            .checked_sub(diff::MIN_REVIEW_BATCH_BYTES + 20)
+            .expect("the complete review contract must leave room for a minimum batch");
+        let local_edge = format!("{title}{}", "x".repeat(padding));
+        let ci_edge = format!("{title}{}", "x".repeat(padding + 16));
+        let below_floor = format!("{title}{}", "x".repeat(padding + 400));
 
         let local_budgets = batch_budgets_for_title(&local_edge);
         assert_eq!(local_budgets.synthesis, 4_116);
@@ -3911,6 +4467,178 @@ mod tests {
             diff::MIN_REVIEW_BATCH_BYTES - 380
         );
         assert!(!review_batch_budgets_are_usable(below_floor_budgets));
+    }
+
+    #[test]
+    fn incremental_context_and_intent_reach_every_batch_and_are_charged_to_admission() {
+        let cfg = Config {
+            model: "postil-bench/recorded".into(),
+            api_base: "http://127.0.0.1:1".into(),
+            ..Config::default()
+        };
+        let system = prompt::system_prompt(
+            &cfg,
+            Date::from_calendar_date(2026, time::Month::September, 30).unwrap(),
+        );
+        let models = [cfg.model.clone()];
+        let complete = "diff --git a/k8s/routes.yaml b/k8s/routes.yaml\n--- a/k8s/routes.yaml\n+++ b/k8s/routes.yaml\n@@ -1,2 +1,1 @@\n name: kept\n-name: removed-route\n";
+        let views = diff::pull_request_context_views(complete, MAX_PULL_REQUEST_CONTEXT_BYTES);
+        let context = |change_context| PrContext {
+            repo: Some("example/project"),
+            title: Some("Remove the unused route"),
+            body: Some("The route receives no traffic."),
+            incremental: true,
+            content_policy: false,
+            change_context,
+        };
+        let budgets = |change_context| {
+            serialized_review_batch_budgets(
+                &cfg,
+                cfg.max_findings,
+                &models,
+                &system,
+                &context(change_context),
+                None,
+            )
+            .unwrap()
+        };
+        let without = budgets(None);
+        let with = budgets(Some(views[0].as_str()));
+        let request_bytes = |change_context| {
+            let mut user = prompt::user_prompt(
+                &context(change_context),
+                BOUNDED_SOURCE_BATCH_CONTEXT,
+                cfg.max_findings,
+            );
+            user.push_str(MULTIPLE_BATCH_CONTEXT);
+            crate::llm::serialized_review_request_bytes(
+                &cfg,
+                &cfg.model,
+                &system,
+                &user,
+                crate::llm::REVIEW_MAX_OUTPUT_TOKENS,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            without.source - with.source,
+            request_bytes(Some(views[0].as_str())) - request_bytes(None)
+        );
+        let meta = PrMeta {
+            title: "Remove the unused route".into(),
+            body: "The route receives no traffic.".into(),
+            head_sha: "head".into(),
+            base_sha: "base".into(),
+            target_sha: None,
+            changed_files: None,
+        };
+        let batch_context = ReviewBatchPromptContext {
+            max_findings: 5,
+            repo: Some("example/project"),
+            meta: Some(&meta),
+            incremental: true,
+            content_policy_active: false,
+            bounded_selection: false,
+            multiple: true,
+            feedback: None,
+            change_context: Some(views[0].as_str()),
+        };
+        for first in [true, false] {
+            let (evidence, user, _) = review_batch_prompt(
+                &batch_context,
+                "### k8s/alert.yaml\n     1 + router=~\"kept\"\n".into(),
+                first,
+            );
+            assert!(user.contains("PR title: Remove the unused route"));
+            assert!(user.contains("PR description:\nThe route receives no traffic."));
+            assert!(user.contains("-name: removed-route"));
+            assert!(!evidence.contains("removed-route"));
+            assert!(
+                !diff::review_batch_has_evidence_anchor(&evidence, "k8s/routes.yaml", 1),
+                "complete-change context is not review evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn feedback_is_charged_to_serialized_admission_and_every_generator_batch() {
+        let cfg = Config {
+            model: "postil-bench/recorded".into(),
+            api_base: "http://127.0.0.1:1".into(),
+            ..Config::default()
+        };
+        let context = PrContext {
+            repo: Some("example/project"),
+            title: None,
+            body: None,
+            incremental: false,
+            content_policy: false,
+            change_context: None,
+        };
+        let system = prompt::system_prompt(
+            &cfg,
+            Date::from_calendar_date(2026, time::Month::September, 21).unwrap(),
+        );
+        let feedback =
+            crate::review_feedback::test_feedback(&crate::review_feedback::fixture()).unwrap();
+        let models = [cfg.model.clone()];
+        let original = serialized_review_batch_budgets(
+            &cfg,
+            cfg.max_findings,
+            &models,
+            &system,
+            &context,
+            None,
+        )
+        .unwrap();
+        let enriched = serialized_review_batch_budgets(
+            &cfg,
+            cfg.max_findings,
+            &models,
+            &system,
+            &context,
+            Some(&feedback),
+        )
+        .unwrap();
+        let request_bytes = |feedback| {
+            let mut user = prompt::user_prompt_with_feedback(
+                &context,
+                BOUNDED_SOURCE_BATCH_CONTEXT,
+                cfg.max_findings,
+                feedback,
+            );
+            user.push_str(MULTIPLE_BATCH_CONTEXT);
+            crate::llm::serialized_review_request_bytes(
+                &cfg,
+                &cfg.model,
+                &system,
+                &user,
+                crate::llm::REVIEW_MAX_OUTPUT_TOKENS,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            original.source - enriched.source,
+            request_bytes(Some(&feedback)) - request_bytes(None)
+        );
+        assert!(enriched.synthesis < original.synthesis);
+        let batch_context = ReviewBatchPromptContext {
+            max_findings: 5,
+            repo: Some("example/project"),
+            meta: None,
+            incremental: false,
+            content_policy_active: true,
+            bounded_selection: false,
+            multiple: true,
+            feedback: Some(&feedback),
+            change_context: None,
+        };
+        for first in [true, false] {
+            let (evidence, user, _) =
+                review_batch_prompt(&batch_context, "src/a.rs\n1 + check();".into(), first);
+            assert!(!evidence.contains("caller verifies"));
+            assert!(user.contains("The caller verifies this condition."));
+        }
     }
 
     #[test]
@@ -4196,6 +4924,8 @@ mod tests {
         assert!(envelope.findings.iter().any(|finding| {
             finding.path == crate::envelope::OPERATIONAL_PATH
                 && finding.title == "Large review coverage is incomplete"
+                && finding.body.contains("1 normalized hunk unreviewed")
+                && finding.body.contains("cannot be trusted as a pass")
         }));
         assert_eq!(
             envelope
@@ -4481,7 +5211,7 @@ mod tests {
         assert_eq!(hosted_review_timeout_secs(&scorer_disabled), 360);
         assert_eq!(
             crate::llm::max_hosted_review_batches(&scorer_disabled, false).unwrap(),
-            20
+            23
         );
 
         let scorer_enabled_budgets = hosted_review_phase_budgets(&scorer_enabled);
@@ -4502,7 +5232,7 @@ mod tests {
         assert_eq!(hosted_review_timeout_secs(&scorer_enabled), 240);
         assert_eq!(
             crate::llm::max_hosted_review_batches(&scorer_enabled, false).unwrap(),
-            12
+            22
         );
     }
 
@@ -4538,6 +5268,147 @@ mod tests {
                 .to_string()
                 .contains("required hosted check publication failed")
         );
+    }
+
+    #[test]
+    fn lifecycle_identity_keeps_blocking_evidence_and_excludes_terminal_copies() {
+        let cfg = Config::default();
+        let mut blocker = finding("src/auth.rs", 7, "The guard is bypassed.");
+        blocker.evidence = Some("execute();".into());
+        blocker.scorer_reason = Some("The guard is absent before execution.".into());
+        let mut weaker = blocker.clone();
+        weaker.severity = Severity::Warn;
+        weaker.confidence = 0.99;
+        weaker.body = "A weaker assessment of the guard.".into();
+        for reverse in [false, true] {
+            let mut findings = vec![weaker.clone(), blocker.clone()];
+            if reverse {
+                findings.reverse();
+            }
+            let mut resolved = vec![blocker.clone()];
+            let mut suppressed = vec![SuppressedFinding {
+                finding: blocker.clone(),
+                reason: SuppressionReason::DuplicateRootCause,
+            }];
+            assert_eq!(
+                reconcile_finding_identities(
+                    &cfg,
+                    None,
+                    &mut findings,
+                    &mut resolved,
+                    &mut suppressed,
+                ),
+                1
+            );
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].body, blocker.body);
+            assert_eq!(findings[0].scorer_reason, blocker.scorer_reason);
+            assert_eq!(findings[0].evidence, blocker.evidence);
+            assert!(crate::envelope::finding_blocks_gate(
+                &findings[0],
+                "error",
+                &[],
+                false
+            ));
+            assert!(resolved.is_empty());
+            assert!(suppressed.is_empty());
+        }
+    }
+
+    #[test]
+    fn lifecycle_identity_preserves_kind_and_supported_machine_claim_blockers() {
+        let cfg = Config {
+            block_on_kinds: vec![Kind::HumanEscalation],
+            ..Config::default()
+        };
+        let mut blocker = finding("src/auth.rs", 7, "The supported concern needs review.");
+        blocker.id = Some("same-lifecycle".into());
+        blocker.kind = Kind::HumanEscalation;
+        blocker.severity = Severity::Warn;
+        blocker.confidence = 0.4;
+        for deferred in [false, true] {
+            let mut nonblocking = blocker.clone();
+            nonblocking.severity = Severity::Error;
+            nonblocking.confidence = if deferred { 0.99 } else { 0.2 };
+            nonblocking.machine_claim_deferred = deferred;
+            let mut findings = vec![nonblocking, blocker.clone()];
+            reconcile_finding_identities(
+                &cfg,
+                None,
+                &mut findings,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].severity, Severity::Warn);
+            assert!(!findings[0].machine_claim_deferred);
+            assert!(crate::envelope::finding_blocks_gate(
+                &findings[0],
+                "error",
+                &["humanEscalation".into()],
+                false,
+            ));
+        }
+    }
+
+    #[test]
+    fn lifecycle_identity_keeps_distinct_duplicate_suppressions_separate_from_active_evidence() {
+        let mut active = finding("src/auth.rs", 7, "The guard is bypassed.");
+        active.id = Some("active-concern".into());
+        let mut duplicate = active.clone();
+        duplicate.id = Some("duplicate-candidate".into());
+        let mut findings = vec![active];
+        let mut resolved = Vec::new();
+        let mut suppressed = vec![SuppressedFinding {
+            finding: duplicate,
+            reason: SuppressionReason::DuplicateRootCause,
+        }];
+        assert_eq!(
+            reconcile_finding_identities(
+                &Config::default(),
+                None,
+                &mut findings,
+                &mut resolved,
+                &mut suppressed,
+            ),
+            0
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(suppressed.len(), 1);
+        assert_eq!(suppressed[0].reason, SuppressionReason::DuplicateRootCause);
+        assert!(resolved.is_empty());
+        assert!(crate::envelope::finding_blocks_gate(
+            &findings[0],
+            "error",
+            &[],
+            false
+        ));
+    }
+
+    #[test]
+    fn lifecycle_identity_deduplicates_terminal_states_without_merging_distinct_evidence() {
+        let mut first = finding("src/auth.rs", 7, "First source operation.");
+        first.evidence = Some("first();".into());
+        let mut second = first.clone();
+        second.evidence = Some("second();".into());
+        let mut findings = vec![first.clone(), second];
+        let retired = finding("src/retired.rs", 9, "Retired concern.");
+        let mut resolved = vec![retired.clone(), retired.clone()];
+        let mut suppressed = vec![SuppressedFinding {
+            finding: retired,
+            reason: SuppressionReason::NonActionable,
+        }];
+        reconcile_finding_identities(
+            &Config::default(),
+            Some("head"),
+            &mut findings,
+            &mut resolved,
+            &mut suppressed,
+        );
+        assert_eq!(findings.len(), 2);
+        assert_ne!(findings[0].id, findings[1].id);
+        assert_eq!(resolved.len(), 1);
+        assert!(suppressed.is_empty());
     }
 
     #[test]
@@ -4785,6 +5656,7 @@ mod tests {
         let mut baseline_repository_claim = finding("src/baseline.rs", 3, "widget is absent");
         baseline_repository_claim.repository_claim = Some(claim);
         let mut application = crate::adjudication::AdjudicationApplication {
+            scopes: Default::default(),
             kept: vec![
                 fresh_repository_claim.clone(),
                 fresh_local_finding.clone(),
@@ -4792,6 +5664,8 @@ mod tests {
             ],
             kept_indices: vec![0, 1, 2],
             unresolved_indices: vec![0, 1, 2],
+            invalid_refutation_indices: Vec::new(),
+            recovered_duplicate_indices: Vec::new(),
             resolved_indices: vec![],
             suppressed: vec![],
         };
@@ -4854,6 +5728,7 @@ mod tests {
         security_finding.evidence = Some(evidence.into());
         let baseline_platform = fresh_platform.clone();
         let mut application = crate::adjudication::AdjudicationApplication {
+            scopes: Default::default(),
             kept: vec![
                 fresh_platform.clone(),
                 direct_removal.clone(),
@@ -4862,6 +5737,8 @@ mod tests {
             ],
             kept_indices: vec![0, 1, 2, 3],
             unresolved_indices: vec![0, 1, 2, 3],
+            invalid_refutation_indices: Vec::new(),
+            recovered_duplicate_indices: Vec::new(),
             resolved_indices: Vec::new(),
             suppressed: Vec::new(),
         };
@@ -5020,9 +5897,12 @@ mod tests {
         rejected.machine_claim = Some(source_claim);
         let ordinary = finding("src/identity.rs", 3, "ordinary finding");
         let application = crate::adjudication::AdjudicationApplication {
+            scopes: Default::default(),
             kept: vec![ordinary.clone()],
             kept_indices: vec![1],
             unresolved_indices: Vec::new(),
+            invalid_refutation_indices: Vec::new(),
+            recovered_duplicate_indices: Vec::new(),
             resolved_indices: vec![0],
             suppressed: vec![SuppressedFinding {
                 finding: rejected.clone(),
