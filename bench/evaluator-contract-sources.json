@@ -13,6 +13,7 @@
   "bench/src/cohort-run.ts",
   "bench/src/compare-baseline.ts",
   "bench/src/generation-evidence.ts",
+  "bench/src/git-batch-blobs.ts",
   "bench/src/harness.ts",
   "bench/src/live.ts",
   "bench/src/livemodels-score.ts",

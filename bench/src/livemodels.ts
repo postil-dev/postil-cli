@@ -26,6 +26,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import evaluatorContractSourcePaths from "../evaluator-contract-sources.json";
 import reviewContractSourcePaths from "../review-contract-sources.json";
+import { readNamedGitBlobs } from "./git-batch-blobs";
 import { ATTRIBUTION_BANK } from "../fixtures/attribution-bank";
 import { API_KEY_ENV_NAMES_TEXT, forwardApiKey, resolveApiKeyName } from "./api-key";
 import {
@@ -2158,59 +2159,58 @@ export async function assertGitTreeSourceAuthority(
   sourceSha: string,
   paths: readonly string[],
 ): Promise<void> {
+  await collectGitTreeSourceAuthority(repositoryRoot, sourceSha, paths);
+}
+
+async function collectGitTreeSourceAuthority(
+  repositoryRoot: string,
+  sourceSha: string,
+  paths: readonly string[],
+): Promise<Map<string, Buffer>> {
   const uniquePaths = [...new Set(paths)];
   uniquePaths.forEach(qualificationPathComponents);
+  const options = { cwd: repositoryRoot, timeout: 15_000, maxBuffer: 1024 * 1024, encoding: "buffer" as const };
+  const [{ stdout: treeStdout }, { stdout: indexStdout }] = await Promise.all([
+    execFile("git", ["ls-tree", "-rz", sourceSha, "--", ...uniquePaths], options),
+    execFile("git", ["ls-files", "--stage", "-z", "--", ...uniquePaths], options),
+  ]);
+  const entries = (bytes: Buffer, pattern: RegExp, kind: string) => {
+    const result = new Map<string, { mode: string; objectId: string }>();
+    if (bytes.length > 0 && bytes.at(-1) !== 0) throw new Error(`qualification ${kind} output is malformed`);
+    for (const record of bytes.toString("utf8").split("\0").slice(0, -1)) {
+      const match = pattern.exec(record);
+      if (match === null || !uniquePaths.includes(match[3]!) || result.has(match[3]!)) {
+        throw new Error(`qualification ${kind} output is malformed`);
+      }
+      result.set(match[3]!, { mode: match[1]!, objectId: match[2]! });
+    }
+    return result;
+  };
+  const tree = entries(Buffer.from(treeStdout), /^(100644|100755) blob ([0-9a-f]{40,64})\t(.+)$/u, "tree");
+  const index = entries(Buffer.from(indexStdout), /^(100644|100755) ([0-9a-f]{40,64}) 0\t(.+)$/u, "index");
+  for (const path of uniquePaths) {
+    if (!tree.has(path)) throw new Error(`qualification source ${sourceSha} does not track regular file ${path}`);
+    const indexed = index.get(path);
+    const committed = tree.get(path)!;
+    if (indexed === undefined || indexed.mode !== committed.mode || indexed.objectId !== committed.objectId) {
+      throw new Error(`qualification index path ${path} differs from the named Git source`);
+    }
+  }
+  const blobBytes = readNamedGitBlobs(repositoryRoot, uniquePaths.map((path) => tree.get(path)!.objectId),
+    uniquePaths.map((path) => tree.get(path)!.objectId));
+  const sources = new Map(uniquePaths.map((path, index) => [path, blobBytes[index]!]));
   const repositoryHandle = await openQualificationRepositoryRoot(repositoryRoot);
   try {
     await Promise.all(uniquePaths.map(async (path) => {
-      const [{ stdout: treeStdout }, { stdout: indexStdout }] = await Promise.all([
-        execFile("git", ["ls-tree", "-z", sourceSha, "--", path], {
-          cwd: repositoryRoot,
-          timeout: 15_000,
-          maxBuffer: 1024 * 1024,
-        }),
-        execFile("git", ["ls-files", "--stage", "-z", "--", path], {
-          cwd: repositoryRoot,
-          timeout: 15_000,
-          maxBuffer: 1024 * 1024,
-        }),
-      ]);
-      const treeEntry = /^(100644|100755) blob ([0-9a-f]+)\t(.+)$/u.exec(
-        treeStdout.replace(/\0$/u, ""),
-      );
-      if (treeEntry === null || treeEntry[3] !== path) {
-        throw new Error(`qualification source ${sourceSha} does not track regular file ${path}`);
-      }
-      const indexEntry = /^(100644|100755) ([0-9a-f]+) 0\t(.+)$/u.exec(
-        indexStdout.replace(/\0$/u, ""),
-      );
-      if (indexEntry === null || indexEntry[3] !== path ||
-          indexEntry[1] !== treeEntry[1] || indexEntry[2] !== treeEntry[2]) {
-        throw new Error(`qualification index path ${path} differs from the named Git source`);
-      }
-      const treeBytes = await readGitBlob(repositoryRoot, treeEntry[2]!);
       await readQualificationWorktreeFile(repositoryHandle, path, {
-        bytes: treeBytes,
-        executable: treeEntry[1] === "100755",
+        bytes: sources.get(path)!,
+        executable: tree.get(path)!.mode === "100755",
       });
     }));
   } finally {
     await repositoryHandle.close();
   }
-}
-
-async function readGitBlob(repositoryRoot: string, objectId: string): Promise<Buffer> {
-  const { stdout } = await execFile("git", ["cat-file", "blob", objectId], {
-    cwd: repositoryRoot,
-    timeout: 15_000,
-    maxBuffer: MAX_QUALIFICATION_SOURCE_BYTES + 1,
-    encoding: "buffer",
-  });
-  const bytes = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
-  if (bytes.length > MAX_QUALIFICATION_SOURCE_BYTES) {
-    throw new Error("qualification Git source blob exceeds the bounded source size");
-  }
-  return bytes;
+  return sources;
 }
 
 function requiredFsFlag(name: "O_NOFOLLOW" | "O_DIRECTORY"): number {
@@ -2339,30 +2339,6 @@ export async function readPinnedQualificationWorktreeFile(
   }
 }
 
-async function readGitTreeSource(
-  repositoryRoot: string,
-  sourceSha: string,
-  path: string,
-): Promise<Buffer> {
-  const { stdout } = await execFile("git", ["show", `${sourceSha}:${path}`], {
-    cwd: repositoryRoot,
-    timeout: 15_000,
-    maxBuffer: 16 * 1024 * 1024,
-    encoding: "buffer",
-  });
-  return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
-}
-
-async function hashGitTreeSources(
-  repositoryRoot: string,
-  sourceSha: string,
-  paths: readonly string[],
-): Promise<string> {
-  const sources = await Promise.all(paths.map(async (path) =>
-    [path, await readGitTreeSource(repositoryRoot, sourceSha, path)] as const));
-  return hashNamedSources(sources);
-}
-
 export async function resolveQualificationSourceAuthority(
   repositoryRoot: string,
 ): Promise<QualificationSourceAuthority> {
@@ -2374,13 +2350,12 @@ export async function resolveQualificationSourceAuthority(
     ...BINARY_SOURCE_PATHS,
     "config.toml",
   ];
-  await assertGitTreeSourceAuthority(repositoryRoot, sourceSha, authorityPaths);
-  const [fixtureHash, reviewContractHash, evaluatorContractHash, configBytes] = await Promise.all([
-    hashGitTreeSources(repositoryRoot, sourceSha, FIXTURE_SET_SOURCE_PATHS),
-    hashGitTreeSources(repositoryRoot, sourceSha, REVIEW_CONTRACT_SOURCE_PATHS),
-    hashGitTreeSources(repositoryRoot, sourceSha, EVALUATOR_CONTRACT_SOURCE_PATHS),
-    readGitTreeSource(repositoryRoot, sourceSha, "config.toml"),
-  ]);
+  const sources = await collectGitTreeSourceAuthority(repositoryRoot, sourceSha, authorityPaths);
+  const hashSources = (paths: readonly string[]) => hashNamedSources(paths.map((path) => [path, sources.get(path)!] as const));
+  const fixtureHash = hashSources(FIXTURE_SET_SOURCE_PATHS);
+  const reviewContractHash = hashSources(REVIEW_CONTRACT_SOURCE_PATHS);
+  const evaluatorContractHash = hashSources(EVALUATOR_CONTRACT_SOURCE_PATHS);
+  const configBytes = sources.get("config.toml")!;
   return {
     sourceSha,
     fixtureHash,

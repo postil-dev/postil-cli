@@ -94,6 +94,10 @@ const EVALUATOR_CONTRACT_SOURCES: &[(&str, &str)] = &[
         include_str!("../bench/src/generation-evidence.ts"),
     ),
     (
+        "bench/src/git-batch-blobs.ts",
+        include_str!("../bench/src/git-batch-blobs.ts"),
+    ),
+    (
         "bench/src/harness.ts",
         include_str!("../bench/src/harness.ts"),
     ),

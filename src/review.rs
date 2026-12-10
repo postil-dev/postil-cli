@@ -1770,19 +1770,19 @@ fn serialized_review_batch_budget_for_shape(
     suffix: &str,
     feedback: Option<&crate::review_feedback::ReviewFeedback>,
 ) -> Result<usize> {
-    let review_output_tokens = crate::llm::REVIEW_MAX_OUTPUT_TOKENS as usize;
     let mut admission_user =
         prompt::user_prompt_with_feedback(context, batch_context, max_findings, feedback);
     admission_user.push_str(suffix);
     models
         .iter()
         .map(|model| {
+            let review_output_tokens = crate::llm::review_max_output_tokens(model);
             crate::llm::serialized_review_request_bytes(
                 cfg,
                 model,
                 system,
                 &admission_user,
-                crate::llm::REVIEW_MAX_OUTPUT_TOKENS,
+                review_output_tokens,
             )
             .map(|input_bytes| {
                 // Serialized UTF-8 bytes are the established tokenizer-independent
@@ -1791,7 +1791,7 @@ fn serialized_review_batch_budget_for_shape(
                 // model context and output-token limits.
                 let input_token_upper_bound = input_bytes;
                 crate::llm::conservative_context_tokens(model)
-                    .saturating_sub(review_output_tokens)
+                    .saturating_sub(review_output_tokens as usize)
                     .saturating_sub(input_token_upper_bound)
                     .min(MAX_REVIEW_BATCH_BYTES)
             })
