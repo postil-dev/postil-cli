@@ -482,7 +482,9 @@ pub(crate) mod review_feedback {
     use sha2::{Digest, Sha256};
 
     pub(crate) const MAX_FEEDBACK_BYTES: usize = 32 * 1024;
-    const MAX_THREADS: usize = 20;
+    // Match the hosted reconciler's publication ceiling. The document byte
+    // budget and both comment limits still apply to the complete snapshot.
+    const MAX_THREADS: usize = 100;
     const MAX_COMMENTS_PER_THREAD: usize = 20;
     const MAX_COMMENTS: usize = 128;
     const MAX_BODY_BYTES: usize = 4 * 1024;
@@ -1029,6 +1031,47 @@ pub(crate) mod review_feedback {
             document = fixture();
             document["threads"] = vec![thread; MAX_THREADS + 1].into();
             assert!(test_feedback(&document).is_err());
+        }
+
+        #[test]
+        fn feedback_preserves_all_published_threads_and_binds_late_replies() {
+            let mut document = fixture();
+            let template = document["threads"][0].clone();
+            let mut threads = Vec::new();
+            for n in 1..=101 {
+                let mut thread = template.clone();
+                thread["findingId"] = format!("finding-{n}").into();
+                thread["rootCommentId"] = (1000 + n).into();
+                let mut reply = thread["comments"][0].clone();
+                reply["commentId"] = (2000 + n).into();
+                reply["body"] = format!("reply-{n}").into();
+                thread["comments"] = serde_json::json!([reply]);
+                threads.push(thread);
+            }
+            for count in [19, 20, 21, 100] {
+                document["threads"] = threads[..count].to_vec().into();
+                let feedback = test_feedback(&document).unwrap();
+                let mut prompt = String::new();
+                feedback.append_context(&mut prompt);
+                let context = prompt.lines().last().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(context).unwrap(),
+                    document
+                );
+                let identity = feedback.bind_plan_identity("plan");
+                document["threads"][count - 1]["comments"][0]["body"] = "edited".into();
+                assert_ne!(
+                    test_feedback(&document).unwrap().bind_plan_identity("plan"),
+                    identity
+                );
+            }
+            document["threads"] = threads.into();
+            assert!(
+                test_feedback(&document)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("thread limit")
+            );
         }
 
         #[test]
