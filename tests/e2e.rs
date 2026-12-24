@@ -195,7 +195,7 @@ impl Respond for AllUnresolvedAdjudicator {
     }
 }
 
-const ADJUDICATION_CORRECTION_SUFFIX: &str = "\n\nReturn the complete adjudication JSON array for the original candidate IDs. Correct the rejected output using only the supplied evidence. A refutation needs candidate-specific contradictory evidence, not its own citation or unsupported prose. A context-anchored confirmation needs an exact causal change reference. Preserve all structural, scope and publication rules. Never invent evidence or references, silently drop a candidate, or fabricate a verdict.";
+const ADJUDICATION_CORRECTION_SUFFIX: &str = "\n\nReturn the complete adjudication JSON array for all original candidate IDs. Refute only with exact contradictory source for that candidate, never its own citation. For a matching diff line, remove only the diff marker and preserve indentation. If proof is insufficient, use unresolved with empty revisedTitle, revisedBody and evidence and null duplicateOf. Context confirmation needs an exact causal change reference. Never invent evidence. Keep all rules.";
 
 fn adjudication_payload(request: &Value) -> Value {
     let text = request["messages"].as_array().unwrap().last().unwrap()["content"]
