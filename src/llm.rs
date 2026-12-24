@@ -3325,10 +3325,9 @@ impl LlmClient {
     ) -> std::result::Result<ScorerReview, ModelError> {
         let mut scorer_client = self.clone();
         let deadline = Instant::now() + timeout;
-        scorer_client.scorer_deadline = Some(
-            self.total_deadline
-                .map_or(deadline, |total| deadline.min(total)),
-        );
+        let deadline = self
+            .total_deadline
+            .map_or(deadline, |total| deadline.min(total));
         let mut failed_usage = Usage::default();
         let mut failed_model_usage = Vec::new();
         let mut failed_incidents: Vec<ModelIncident> = Vec::new();
@@ -3343,6 +3342,15 @@ impl LlmClient {
                 chain.len()
             );
             let started_at = Instant::now();
+            // A slow primary must not consume the fallback's entire window.
+            // Retries and repairs share this slot. An early failure leaves
+            // the full unused balance for the next configured scorer.
+            let has_fallback = index + 1 < chain.len();
+            scorer_client.scorer_deadline = Some(if has_fallback && started_at < deadline {
+                started_at + (deadline - started_at) / 2
+            } else {
+                deadline
+            });
             match scorer_client
                 .score_with_model(model, system, user, expected_len)
                 .await
@@ -3363,6 +3371,9 @@ impl LlmClient {
                     return Ok(r);
                 }
                 Err(mut e) => {
+                    if has_fallback && e.is_deadline_exceeded() && Instant::now() < deadline {
+                        e.error = RequestTimedOut.into();
+                    }
                     failed_incidents.extend(e.model_incidents.clone());
                     failed_incidents.push(e.incident(ModelIncidentPhase::Scorer));
                     usage_accounting_complete &= e.usage_accounting_complete;
@@ -3376,9 +3387,9 @@ impl LlmClient {
                         );
                         e.model_usage = failed_model_usage;
                         e.model_incidents = failed_incidents;
+                        e.usage_accounting_complete = usage_accounting_complete;
                         return Err(e);
                     }
-                    let has_fallback = index + 1 < chain.len();
                     if e.is_timeout() && has_fallback {
                         eprintln!(
                             "postil: scorer {model_log} timed out after {elapsed}, falling back to next scorer"
@@ -7491,6 +7502,59 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.downcast_ref::<ReviewContextExceeded>().is_some());
+    }
+
+    #[tokio::test]
+    async fn slow_scorer_leaves_time_for_configured_fallback_without_changing_route() {
+        let server = MockServer::start().await;
+        let config = Config {
+            api_base: server.uri(),
+            api_format: ApiFormat::OpenaiCompatible,
+            scorer_enabled: true,
+            scorer: "provider/primary".into(),
+            scorer_fallback: "provider/backup".into(),
+            ..Config::default()
+        };
+        let mut client = LlmClient::build(
+            &config,
+            "test-key".into(),
+            Duration::from_secs(10),
+            None,
+            None,
+        )
+        .unwrap();
+        *client.http.lock().unwrap() = Some(reqwest::Client::new());
+        client.request_decorations.pinned_upstream_provider_route = Some("azure/eu".into());
+        for (model, delay) in [("provider/primary", 5000), ("provider/backup", 0)] {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .and(wiremock::matchers::body_partial_json(json!({"model": model})))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(delay)).set_body_json(json!({
+                    "choices": [{"finish_reason":"stop","message":{"content": r#"{"scores":[{"confidence":0.7,"kind":"risk","reason":"The retry can repeat the debit."}]}"#}}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":3}
+                })))
+                .expect(1).mount(&server).await;
+        }
+        let scored = client
+            .score_findings(&config, "system", "user", 1, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(scored.model_used, "provider/backup");
+        assert_eq!(scored.model_usage.len(), 2);
+        assert!(!scored.usage_accounting_complete);
+        assert!(
+            scored
+                .model_incidents
+                .iter()
+                .any(|i| i.recovered && i.recovery == Some(ModelIncidentRecovery::Fallback))
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            let body = request.body_json::<serde_json::Value>().unwrap();
+            assert_eq!(body["provider"]["order"], json!(["azure/eu"]));
+            assert_eq!(body["provider"]["allow_fallbacks"], false);
+        }
     }
 
     #[test]
