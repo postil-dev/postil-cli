@@ -11004,6 +11004,14 @@ mod tests {
             .unwrap();
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);
+        let correction: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let guidance = correction["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&user)
+            .unwrap();
+        assert!(guidance.contains("preserve indentation"));
+        assert!(guidance.contains("use unresolved"));
         let mut expected: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(expected["messages"][1]["content"], user);
         expected["messages"][1]["content"] =
