@@ -114,6 +114,7 @@ jobs:
 
   prepare:
     needs: validate
+    environment: qualification
     runs-on: ubuntu-latest
     timeout-minutes: 270
     permissions:
@@ -130,27 +131,27 @@ jobs:
           bun-version: 1.3.14
       - name: Require a working OpenRouter credential
         env:
-          COMPLETION_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          COMPLETION_API_KEY: ${{ secrets.POSTIL_CLI_QUALIFICATION_KEY }}
         run: |
           set -euo pipefail
           if [[ -z "${COMPLETION_API_KEY}" ]]; then
-            echo "::error::OPENROUTER_API_KEY is not set."
+            echo "::error::POSTIL_CLI_QUALIFICATION_KEY is not set."
             exit 1
           fi
           status="$(printf 'Authorization: Bearer %s\n' "$COMPLETION_API_KEY" |
             curl --fail-with-body --silent --show-error \
-            --output /tmp/openrouter-key.json --write-out '%{http_code}' \
+            --output "$RUNNER_TEMP/openrouter-key.json" --write-out '%{http_code}' \
             --connect-timeout 10 --max-time 30 \
             --header @- \
             https://openrouter.ai/api/v1/key)" || {
-            echo "::error::OPENROUTER_API_KEY was rejected by OpenRouter (HTTP ${status:-none})."
+            echo "::error::POSTIL_CLI_QUALIFICATION_KEY was rejected by OpenRouter (HTTP ${status:-none})."
             exit 1
           }
-          jq -e '.data.limit_remaining == null or .data.limit_remaining >= 1' \
-            /tmp/openrouter-key.json >/dev/null || {
-              echo "::error::OPENROUTER_API_KEY has insufficient calibration credit."
-              exit 1
-            }
+          # Reject unlimited or recurring budgets before any paid sample.
+          if ! jq -e -f .github/qualification-credit.jq "$RUNNER_TEMP/openrouter-key.json" >/dev/null; then
+            echo '::error::The qualification key must have a non-resetting limit of at most $5 and at least $1 left.'
+            exit 1
+          fi
       - run: cargo build --quiet --release
       - name: Install benchmark dependencies
         working-directory: bench
@@ -189,6 +190,7 @@ jobs:
 
   sample:
     needs: [validate, prepare]
+    environment: qualification
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -261,7 +263,7 @@ jobs:
         id: execute-sample
         working-directory: bench
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.POSTIL_CLI_QUALIFICATION_KEY }}
           POSTIL_BIN: ${{ runner.temp }}/prepared/postil
         run: >-
           bun run bench:cohort-run --
@@ -325,6 +327,7 @@ jobs:
 
   record:
     needs: [validate, prepare, sample]
+    environment: qualification
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -431,7 +434,7 @@ jobs:
       - name: Verify independent calibration generations
         working-directory: bench
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.POSTIL_CLI_QUALIFICATION_KEY }}
         run: |
           bun run bench:verify-generations -- \
             --screen-profile ../provisional-models-us.json \

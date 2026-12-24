@@ -115,6 +115,7 @@ jobs:
   bench-live-prepare:
     needs: validate-tag
     if: github.ref != 'refs/tags/v0.9.22'
+    environment: qualification
     runs-on: ubuntu-latest
     timeout-minutes: 270
     permissions:
@@ -134,32 +135,25 @@ jobs:
       # credential. This bounded probe makes that failure immediate and explicit.
       - name: Require a working OpenRouter credential
         env:
-          COMPLETION_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          COMPLETION_API_KEY: ${{ secrets.POSTIL_CLI_QUALIFICATION_KEY }}
         run: |
           set -euo pipefail
           if [[ -z "${COMPLETION_API_KEY}" ]]; then
-            echo "::error::OPENROUTER_API_KEY is not set."
+            echo "::error::POSTIL_CLI_QUALIFICATION_KEY is not set."
             exit 1
           fi
           status="$(printf 'Authorization: Bearer %s\n' "$COMPLETION_API_KEY" |
             curl --fail-with-body --silent --show-error \
-            --output /tmp/openrouter-key.json --write-out '%{http_code}' \
+            --output "$RUNNER_TEMP/openrouter-key.json" --write-out '%{http_code}' \
             --connect-timeout 10 --max-time 30 \
             --header @- \
             https://openrouter.ai/api/v1/key)" || {
-            echo "::error::OPENROUTER_API_KEY was rejected by OpenRouter (HTTP ${status:-none}). Rotate the repository secret."
+            echo "::error::POSTIL_CLI_QUALIFICATION_KEY was rejected by OpenRouter (HTTP ${status:-none}). Check the qualification environment."
             exit 1
           }
-          # A key with a spent limit authenticates and then fails every call.
-          if ! jq -e \
-            '.data.limit_remaining == null or (.data.limit_remaining | type == "number")' \
-            /tmp/openrouter-key.json >/dev/null; then
-            echo "::error::OpenRouter returned an invalid credit limit." >&2
-            exit 1
-          fi
-          if jq -e '.data.limit_remaining != null and .data.limit_remaining < 1' \
-            /tmp/openrouter-key.json >/dev/null; then
-            echo "::error::OPENROUTER_API_KEY has insufficient credit for the release benchmark reserve."
+          # Reject unlimited or recurring budgets before any paid sample.
+          if ! jq -e -f .github/qualification-credit.jq "$RUNNER_TEMP/openrouter-key.json" >/dev/null; then
+            echo '::error::The qualification key must have a non-resetting limit of at most $5 and at least $1 left.'
             exit 1
           fi
           echo "OpenRouter credential accepted."
@@ -213,7 +207,7 @@ jobs:
       - name: Run the embedded hosted scorer gate
         working-directory: bench
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.POSTIL_CLI_QUALIFICATION_KEY }}
           POSTIL_BIN: ${{ github.workspace }}/target/release/postil
           POSTIL_SCORER_EVAL_REPEATS: "3"
           POSTIL_SCORER_EVAL_UPSTREAM_PROVIDER: Azure
@@ -237,6 +231,7 @@ jobs:
   bench-live-sample:
     needs: [validate-tag, bench-live-prepare]
     if: github.ref != 'refs/tags/v0.9.22'
+    environment: qualification
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -324,7 +319,7 @@ jobs:
       - name: Run diff-file live benchmark sample ${{ matrix.sample }}
         working-directory: bench
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.POSTIL_CLI_QUALIFICATION_KEY }}
           POSTIL_BIN: ${{ github.workspace }}/target/release/postil
         run: >-
           bun run bench:cohort-run --
@@ -376,6 +371,7 @@ jobs:
   bench-live:
     if: always() && github.ref != 'refs/tags/v0.9.22'
     needs: [bench-live-prepare, bench-live-sample]
+    environment: qualification
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -513,7 +509,7 @@ jobs:
       - name: Verify independent release generations
         working-directory: bench
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.POSTIL_CLI_QUALIFICATION_KEY }}
         run: |
           bun run bench:verify-generations -- \
             --screen-profile ../provisional-models-us.json \

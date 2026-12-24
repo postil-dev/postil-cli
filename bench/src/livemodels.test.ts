@@ -1430,7 +1430,7 @@ describe("managed admission workflow", () => {
     // The gate derives its model from the binary's embedded configuration so
     // caller drift cannot benchmark a model absent from the release.
     expect(release).not.toContain("REVIEW_MODEL:");
-    expect(release).toContain("OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}");
+    expect(release).toContain("OPENROUTER_API_KEY: ${{ secrets.POSTIL_CLI_QUALIFICATION_KEY }}");
     expect(release).not.toContain("POSTIL_SCORER_EVAL_MODELS:");
     expect(release).toContain('POSTIL_SCORER_EVAL_REPEATS: "3"');
     expect(release).toContain("POSTIL_SCORER_EVAL_UPSTREAM_PROVIDER: Azure");
@@ -1543,7 +1543,7 @@ describe("managed admission workflow", () => {
     expect(final).toContain("SAMPLE_JOB_RESULT: ${{ needs.bench-live-sample.result }}");
     expect(final).toContain('if [[ "${SAMPLE_JOB_RESULT}" != "success" ]]');
     expect(final).toContain("At least one live benchmark sample failed before comparison.");
-    expect(release).toContain("OPENROUTER_API_KEY has insufficient credit for the release benchmark reserve.");
+    expect(release).toContain("The qualification key must have a non-resetting limit");
     expect(release).toContain('echo "OpenRouter credential accepted."');
     expect(release).not.toContain("remaining=\"$(jq -r '.data.limit_remaining");
     expect(release).not.toMatch(/credential accepted.*remaining/iu);
