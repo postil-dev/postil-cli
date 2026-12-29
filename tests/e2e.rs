@@ -196,6 +196,8 @@ impl Respond for AllUnresolvedAdjudicator {
 }
 
 const ADJUDICATION_CORRECTION_SUFFIX: &str = "\n\nReturn the complete adjudication JSON array for all original candidate IDs. Refute only with exact contradictory source for that candidate, never its own citation. For a matching diff line, remove only the diff marker and preserve indentation. If proof is insufficient, use unresolved with empty revisedTitle, revisedBody and evidence and null duplicateOf. Context confirmation needs an exact causal change reference. Never invent evidence. Keep all rules.";
+const REFUTATION_CORRECTION_FEEDBACK: &str = "Validation: refuted adjudication must cite candidate-specific contradictory evidence; location=results[].evidence (candidate index unavailable).";
+const CAUSAL_CORRECTION_FEEDBACK: &str = "Validation: context-anchored confirmation requires a causal change reference; location=results[].scope.cause (candidate index unavailable).";
 
 fn adjudication_payload(request: &Value) -> Value {
     let text = request["messages"].as_array().unwrap().last().unwrap()["content"]
@@ -204,20 +206,49 @@ fn adjudication_payload(request: &Value) -> Value {
     let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
     let payload = stream.next().unwrap().unwrap();
     let suffix = &text[stream.byte_offset()..];
-    assert!(suffix.is_empty() || suffix == ADJUDICATION_CORRECTION_SUFFIX);
+    if !suffix.is_empty() {
+        let feedback = suffix
+            .strip_prefix("\n\n")
+            .and_then(|suffix| suffix.strip_suffix(ADJUDICATION_CORRECTION_SUFFIX))
+            .expect("correction must retain the fixed instructions after its feedback");
+        assert!(feedback.starts_with("Validation: "));
+        assert!(!feedback.contains(['\n', '\r']));
+        assert!(
+            feedback.len() + 2 <= 256,
+            "feedback must fit its byte reserve"
+        );
+    }
     payload
 }
 
-fn assert_adjudication_calls(requests: &[Request], phases: &[&str], envelope: &Value) {
+fn assert_adjudication_calls(
+    requests: &[Request],
+    phases: &[&str],
+    correction_feedback: Option<&str>,
+    envelope: &Value,
+) {
+    assert!(matches!(
+        phases,
+        ["initial"] | ["initial", "schemaRepair" | "semanticRetry"]
+    ));
+    assert_eq!(correction_feedback.is_some(), phases.len() == 2);
     let adjudicators = requests
         .iter()
         .filter(|request| request_system_contains(request, "single finding adjudicator"))
         .collect::<Vec<_>>();
     assert_eq!(adjudicators.len(), phases.len());
     let initial: Value = adjudicators[0].body_json().unwrap();
-    adjudication_payload(&initial);
+    let original_payload = adjudication_payload(&initial);
+    let original_content = initial["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(original_content).unwrap(),
+        original_payload
+    );
     for (index, request) in adjudicators.iter().enumerate() {
         let actual: Value = request.body_json().unwrap();
+        assert_eq!(adjudication_payload(&actual), original_payload);
         let mut expected = initial.clone();
         if index > 0 {
             let content = expected["messages"]
@@ -226,8 +257,9 @@ fn assert_adjudication_calls(requests: &[Request], phases: &[&str], envelope: &V
                 .last_mut()
                 .unwrap();
             content["content"] = json!(format!(
-                "{}{}",
+                "{}\n\n{}{}",
                 content["content"].as_str().unwrap(),
+                correction_feedback.unwrap(),
                 ADJUDICATION_CORRECTION_SUFFIX
             ));
         }
@@ -4058,6 +4090,7 @@ async fn ungrounded_refutation_keeps_candidates_for_the_existing_scorer() {
             } else {
                 &["initial"]
             },
+            scorer_disabled.then_some(REFUTATION_CORRECTION_FEEDBACK),
             &envelope,
         );
         let scorers = requests
@@ -4478,7 +4511,12 @@ async fn malformed_adjudication_output_blocks_under_advisory_provider_policy() {
             .any(|finding| finding["path"] == ".postil/model-output")
     );
     let requests = server.received_requests().await.unwrap();
-    assert_adjudication_calls(&requests, &["initial", "schemaRepair"], &envelope);
+    assert_adjudication_calls(
+        &requests,
+        &["initial", "schemaRepair"],
+        Some("Validation: noArray; location=response (JSON array required)."),
+        &envelope,
+    );
     assert!(
         requests
             .iter()
@@ -7242,7 +7280,12 @@ async fn compact_lockfile_platform_claim_survives_failed_adjudication() {
         assert_eq!(envelope["gate"]["failing"], true);
         let requests = server.received_requests().await.unwrap();
         if refuted {
-            assert_adjudication_calls(&requests, &["initial", "semanticRetry"], &envelope);
+            assert_adjudication_calls(
+                &requests,
+                &["initial", "semanticRetry"],
+                Some(REFUTATION_CORRECTION_FEEDBACK),
+                &envelope,
+            );
         }
         assert!(
             requests.iter().all(|request| !request_system_contains(
@@ -14700,6 +14743,7 @@ async fn fresh_unresolved_repository_claims_are_suppressed() {
                 } else {
                     &["initial"]
                 },
+                refuted.then_some(REFUTATION_CORRECTION_FEEDBACK),
                 &envelope,
             );
             assert!(requests.iter().all(|request| !request_system_contains(
@@ -15155,6 +15199,7 @@ async fn scorer_cannot_suppress_an_unresolved_full_rereview_baseline() {
                 } else {
                     &["initial"]
                 },
+                (status == "refuted").then_some(REFUTATION_CORRECTION_FEEDBACK),
                 &envelope,
             );
             assert!(requests.iter().all(|request| {
@@ -16873,7 +16918,12 @@ async fn causal_scope_contract_prevents_context_relabeling_before_scoring() {
                 phases.len(),
                 "{mode}"
             );
-            assert_adjudication_calls(&requests, phases, &envelope);
+            assert_adjudication_calls(
+                &requests,
+                phases,
+                (phases.len() == 2).then_some(CAUSAL_CORRECTION_FEEDBACK),
+                &envelope,
+            );
         } else {
             assert_eq!(
                 requests
