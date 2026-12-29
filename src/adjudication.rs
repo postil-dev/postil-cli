@@ -15,8 +15,11 @@ pub(crate) const MAX_ADJUDICATION_CORPUS_BYTES: usize = 24 * 1024;
 pub(crate) const MAX_ADJUDICATION_PROMPT_BYTES: usize = 48 * 1024;
 pub(crate) const MAX_ADJUDICATION_OUTPUT_TOKENS: u32 = 8_000;
 pub(crate) const ADJUDICATION_CORRECTION_SUFFIX: &str = "\n\nReturn the complete adjudication JSON array for all original candidate IDs. Refute only with exact contradictory source for that candidate, never its own citation. For a matching diff line, remove only the diff marker and preserve indentation. If proof is insufficient, use unresolved with empty revisedTitle, revisedBody and evidence and null duplicateOf. Context confirmation needs an exact causal change reference. Never invent evidence. Keep all rules.";
-const MAX_ADJUDICATION_INITIAL_PROMPT_BYTES: usize =
-    MAX_ADJUDICATION_PROMPT_BYTES - ADJUDICATION_CORRECTION_SUFFIX.len();
+// Reserve compact validator feedback as well as the fixed correction instructions.
+pub(crate) const MAX_ADJUDICATION_FEEDBACK_BYTES: usize = 256;
+const MAX_ADJUDICATION_INITIAL_PROMPT_BYTES: usize = MAX_ADJUDICATION_PROMPT_BYTES
+    - ADJUDICATION_CORRECTION_SUFFIX.len()
+    - MAX_ADJUDICATION_FEEDBACK_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdjudicationViolation {

@@ -3542,24 +3542,32 @@ impl LlmClient {
                     }
                     error
                 })?;
+                let mut correction_feedback = String::new();
                 let (application, correction_phase) =
                     match parse_adjudication_results(&content, expected_len, Some(call_phase)) {
                         Ok(results) => {
                             let application = validate(results);
-                            let recoverable = application.as_ref().err().is_some_and(|error| {
-                                error
-                                    .downcast_ref::<crate::adjudication::AdjudicationViolation>()
-                                    .is_some()
-                            });
+                            let violation = application
+                                .as_ref()
+                                .err()
+                                .and_then(|error| {
+                                    error
+                                        .downcast_ref::<crate::adjudication::AdjudicationViolation>(
+                                        )
+                                })
+                                .copied();
+                            if let Some(violation) = violation {
+                                correction_feedback = adjudication_semantic_feedback(violation);
+                            }
+                            (application, violation.map(|_| LlmCallPhase::SemanticRetry))
+                        }
+                        Err(reason) => {
+                            correction_feedback = reason.clone();
                             (
-                                application,
-                                recoverable.then_some(LlmCallPhase::SemanticRetry),
+                                Err(anyhow!("finding adjudication syntax is invalid: {reason}")),
+                                Some(LlmCallPhase::SchemaRepair),
                             )
                         }
-                        Err(_) => (
-                            Err(anyhow!("finding adjudication syntax is invalid")),
-                            Some(LlmCallPhase::SchemaRepair),
-                        ),
                     };
                 match application {
                     Ok(application) => {
@@ -3619,7 +3627,7 @@ impl LlmClient {
                             remaining.is_none_or(|remaining| remaining >= RETRY_ATTEMPT_RESERVE),
                             "finding adjudication has no viable correction slot before its deadline"
                         );
-                        adjudication_correction_user(user)
+                        adjudication_correction_user(user, &correction_feedback)
                     })
                     .map_err(|cause| {
                         let mut error = failure(
@@ -6867,14 +6875,34 @@ fn adjudication_count(value: usize) -> serde_json::Value {
     }
 }
 
-fn adjudication_correction_user(user: &str) -> Result<String> {
+fn adjudication_semantic_feedback(violation: crate::adjudication::AdjudicationViolation) -> String {
+    use crate::adjudication::AdjudicationViolation;
+    let field = match violation {
+        AdjudicationViolation::UnknownCandidateIdentity => "candidateId",
+        AdjudicationViolation::ContradictoryRefutation => "evidence",
+        AdjudicationViolation::MissingCausalReference => "scope.cause",
+    };
+    format!("Validation: {violation}; location=results[].{field} (candidate index unavailable).")
+}
+
+// Feedback is constructed only from validator-owned categories, schema field
+// names and numeric locations. Never pass provider text or serde error messages.
+fn adjudication_correction_user(user: &str, feedback: &str) -> Result<String> {
+    ensure!(
+        feedback.len().saturating_add(2) <= crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES,
+        "finding adjudication correction feedback exceeds its admitted bound"
+    );
     ensure!(
         user.len()
+            .saturating_add(feedback.len())
+            .saturating_add(2)
             .saturating_add(ADJUDICATION_CORRECTION_SUFFIX.len())
             <= crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES,
         "finding adjudication correction exceeds its admitted input bound"
     );
-    Ok(format!("{user}{ADJUDICATION_CORRECTION_SUFFIX}"))
+    Ok(format!(
+        "{user}\n\n{feedback}{ADJUDICATION_CORRECTION_SUFFIX}"
+    ))
 }
 
 fn parse_adjudication_results(
@@ -6898,14 +6926,25 @@ fn parse_adjudication_results(
                 "noArray"
             },
         ));
-        "no JSON array found".to_owned()
+        format!(
+            "Validation: {}; location=response (JSON array required).",
+            if content.contains('[') {
+                "unclosedArray"
+            } else {
+                "noArray"
+            },
+        )
     })?;
     let results = serde_json::from_str::<Vec<AdjudicationResult>>(json).map_err(|error| {
         let (code, field) = adjudication_json_class(&error);
         let mut record = adjudication_record("parserRejected", "resultDeserialization", code);
         record["field"] = json!(field);
         emit(record);
-        error.to_string()
+        format!(
+            "Validation: {code}; field={field}; location=JSON array line {} column {}.",
+            error.line(),
+            error.column(),
+        )
     })?;
     let mut record = adjudication_record(
         if results.len() == expected_len {
@@ -6924,7 +6963,7 @@ fn parse_adjudication_results(
     emit(record);
     if results.len() != expected_len {
         return Err(format!(
-            "expected {expected_len} adjudication result(s), got {}",
+            "Validation: resultCountMismatch; location=results; expected={expected_len}; observed={}.",
             results.len()
         ));
     }
@@ -10612,6 +10651,117 @@ mod tests {
     }
 
     #[test]
+    fn adjudication_compact_feedback_has_safe_reason_and_array_location() {
+        let hostile = "private-response-marker";
+        let cases = [
+            (
+                format!(r#"[{{"candidateId":"{hostile}","status":"{hostile}"}}]"#),
+                "invalidEnum",
+                "status",
+            ),
+            (
+                format!(r#"[{{"candidateId":"{hostile}"}}]"#),
+                "missingKnownField",
+                "status",
+            ),
+            (
+                format!(
+                    r#"[{{"candidateId":"{hostile}","status":"unresolved","{hostile}":true}}]"#
+                ),
+                "unknownField",
+                "other",
+            ),
+            (
+                format!(r#"[{{"candidateId":null,"status":"unresolved","evidence":"{hostile}"}}]"#),
+                "wrongType",
+                "other",
+            ),
+            (
+                format!(r#"[{{"candidateId":"{hostile}",?}}]"#),
+                "jsonSyntax",
+                "other",
+            ),
+        ];
+        for (input, code, field) in cases {
+            let failure = parse_adjudication_results(&input, 1, None).unwrap_err();
+            let error = serde_json::from_str::<Vec<AdjudicationResult>>(&input).unwrap_err();
+            assert_eq!(
+                failure,
+                format!(
+                    "Validation: {code}; field={field}; location=JSON array line {} column {}.",
+                    error.line(),
+                    error.column(),
+                )
+            );
+            let correction = adjudication_correction_user("original evidence", &failure).unwrap();
+            assert!(!correction.contains(hostile));
+            assert!(correction.starts_with("original evidence\n\nValidation: "));
+            assert!(correction.ends_with(ADJUDICATION_CORRECTION_SUFFIX));
+            assert!(failure.len() + 2 <= crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES);
+        }
+        assert_eq!(
+            parse_adjudication_results("[]", 1, None).unwrap_err(),
+            "Validation: resultCountMismatch; location=results; expected=1; observed=0."
+        );
+        assert!(adjudication_correction_user("evidence", &"x".repeat(255)).is_err());
+    }
+
+    #[tokio::test]
+    async fn adjudication_compact_schema_feedback_repairs_once_without_raw_response() {
+        let fixture = AdjudicationFixture::new(false, 1);
+        let hostile = "private-response-marker";
+        let invalid = format!(r#"[{{"candidateId":"{hostile}","status":"{hostile}"}}]"#);
+        for repaired in [fixture.output(0), invalid.clone()] {
+            let server = adjudication_server(vec![invalid.clone(), repaired.clone()]).await;
+            let client = adjudication_client(&fixture, &server);
+            let result = client
+                .adjudicate_findings(
+                    &fixture.cfg.model,
+                    "system",
+                    "original immutable evidence",
+                    1,
+                    Duration::from_secs(60),
+                    |results| fixture.validate(results),
+                )
+                .await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 2);
+            let initial: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            let correction: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+            let feedback = correction["messages"][1]["content"].as_str().unwrap();
+            assert!(feedback.contains(
+                "Validation: invalidEnum; field=status; location=JSON array line 1 column "
+            ));
+            assert!(!feedback.contains(hostile));
+            let mut expected = initial.clone();
+            expected["messages"][1]["content"] = correction["messages"][1]["content"].clone();
+            assert_eq!(correction, expected); // Same system, model and route controls.
+            assert_eq!(result.is_ok(), repaired != invalid);
+            let (usage, events, complete) = match &result {
+                Ok(review) => (
+                    review.usage,
+                    &review.model_usage,
+                    review.usage_accounting_complete,
+                ),
+                Err(error) => {
+                    assert!(!format!("{error:#}").contains(hostile));
+                    (
+                        error.usage(),
+                        &error.model_usage,
+                        error.usage_accounting_complete,
+                    )
+                }
+            };
+            assert_eq!(usage.prompt_tokens, 20);
+            assert_eq!(usage.completion_tokens, 4);
+            assert_eq!(usage.cost_micros, Some(6));
+            assert!(complete);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].phase, Some(ModelUsagePhase::SchemaRepair));
+        }
+    }
+
+    #[test]
     fn adjudication_provenance_classifies_only_generated_serde_errors() {
         let hostile = format!(
             "{}{}",
@@ -10982,7 +11132,9 @@ mod tests {
             &crate::envelope::RepositorySearchReceipt::default(),
         )
         .unwrap();
-        let corrected_bytes = user.len() + ADJUDICATION_CORRECTION_SUFFIX.len();
+        let corrected_bytes = user.len()
+            + ADJUDICATION_CORRECTION_SUFFIX.len()
+            + crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES;
         let maximum = crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES;
         assert!(corrected_bytes <= maximum);
         assert!(maximum - corrected_bytes < 64);
@@ -11012,10 +11164,18 @@ mod tests {
             .unwrap();
         assert!(guidance.contains("preserve indentation"));
         assert!(guidance.contains("use unresolved"));
+        assert!(guidance.contains("location=results[].evidence (candidate index unavailable)"));
         let mut expected: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(expected["messages"][1]["content"], user);
-        expected["messages"][1]["content"] =
-            json!(format!("{user}{ADJUDICATION_CORRECTION_SUFFIX}"));
+        expected["messages"][1]["content"] = json!(
+            adjudication_correction_user(
+                &user,
+                &adjudication_semantic_feedback(
+                    crate::adjudication::AdjudicationViolation::ContradictoryRefutation
+                ),
+            )
+            .unwrap()
+        );
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
             expected
@@ -11077,8 +11237,17 @@ mod tests {
         exposure.add_path(&planned, &price).unwrap();
         exposure.add_path(&planned, &price).unwrap();
         for atom in ["\"", "\\", "é", "\\u0000", "\\u001f", "\\n"] {
-            let user = atom.repeat((maximum - ADJUDICATION_CORRECTION_SUFFIX.len()) / atom.len());
-            let corrected = adjudication_correction_user(&user).unwrap();
+            let user = atom.repeat(
+                (maximum
+                    - ADJUDICATION_CORRECTION_SUFFIX.len()
+                    - crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES)
+                    / atom.len(),
+            );
+            let corrected = adjudication_correction_user(
+                &user,
+                &"x".repeat(crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES - 2),
+            )
+            .unwrap();
             assert!(corrected.len() <= maximum);
             for actual in [&user, &corrected] {
                 let body = client.request_body(
@@ -11122,7 +11291,11 @@ mod tests {
             }))
             .unwrap();
             assert!(user.bytes().all(|byte| byte >= 32));
-            let corrected = adjudication_correction_user(&user).unwrap();
+            let corrected = adjudication_correction_user(
+                &user,
+                &"x".repeat(crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES - 2),
+            )
+            .unwrap();
             let body = client.request_body(
                 "z-ai/glm-5.2",
                 &system,
@@ -11435,8 +11608,21 @@ mod tests {
                             );
                             let mut expected: serde_json::Value =
                                 serde_json::from_slice(&requests[0].body).unwrap();
+                            let feedback = match parse_adjudication_results(
+                                &fixture.output(first),
+                                1,
+                                None,
+                            ) {
+                                Err(reason) => reason,
+                                Ok(results) => {
+                                    // The caller can demote unsupported refutations before
+                                    // scope validation, so use its actual first violation.
+                                    let failure = fixture.validate(results).unwrap_err();
+                                    adjudication_semantic_feedback(*failure.downcast_ref::<crate::adjudication::AdjudicationViolation>().unwrap())
+                                }
+                            };
                             expected["messages"][1]["content"] =
-                                json!(format!("{user}{ADJUDICATION_CORRECTION_SUFFIX}"));
+                                json!(adjudication_correction_user(user, &feedback).unwrap());
                             assert_eq!(
                                 serde_json::from_slice::<serde_json::Value>(&requests[1].body)
                                     .unwrap(),
@@ -11839,7 +12025,12 @@ mod tests {
         let maximum = crate::adjudication::MAX_ADJUDICATION_PROMPT_BYTES;
         assert_eq!(
             adjudication_correction_user(
-                &"x".repeat(maximum - ADJUDICATION_CORRECTION_SUFFIX.len())
+                &"x".repeat(
+                    maximum
+                        - ADJUDICATION_CORRECTION_SUFFIX.len()
+                        - crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES
+                ),
+                &"x".repeat(crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES - 2),
             )
             .unwrap()
             .len(),
@@ -11847,11 +12038,17 @@ mod tests {
         );
         assert!(
             adjudication_correction_user(
-                &"x".repeat(maximum - ADJUDICATION_CORRECTION_SUFFIX.len() + 1)
+                &"x".repeat(
+                    maximum
+                        - ADJUDICATION_CORRECTION_SUFFIX.len()
+                        - crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES
+                        + 1
+                ),
+                &"x".repeat(crate::adjudication::MAX_ADJUDICATION_FEEDBACK_BYTES - 2),
             )
             .is_err()
         );
-        assert!(adjudication_correction_user(&"é".repeat(maximum / 2)).is_err());
+        assert!(adjudication_correction_user(&"é".repeat(maximum / 2), "safe").is_err());
         let violation = crate::adjudication::AdjudicationViolation::ContradictoryRefutation;
         assert!(
             anyhow!(violation.to_string())
@@ -11964,7 +12161,7 @@ mod tests {
         assert_eq!(
             parse_adjudication_results("I could not adjudicate this finding.", 1, None)
                 .unwrap_err(),
-            "no JSON array found"
+            "Validation: noArray; location=response (JSON array required)."
         );
     }
 
