@@ -384,6 +384,30 @@ function genericOpenAiCompatibleRequest(
 
 const ADJUDICATION_CORRECTION_SUFFIX = "\n\nReturn the complete adjudication JSON array for all original candidate IDs. Refute only with exact contradictory source for that candidate, never its own citation. For a matching diff line, remove only the diff marker and preserve indentation. If proof is insufficient, use unresolved with empty revisedTitle, revisedBody and evidence and null duplicateOf. Context confirmation needs an exact causal change reference. Never invent evidence. Keep all rules.";
 
+// Accept the old baseline's fixed suffix and only the diagnostics produced by
+// these fixtures. A correction must leave the original candidate JSON intact.
+const correctionFeedback: Record<string, RegExp> = {
+  noArray: /^noArray; location=response \(JSON array required\)\.$/,
+  unclosedArray: /^unclosedArray; location=response \(JSON array required\)\.$/,
+  jsonSyntax: /^jsonSyntax; field=other; location=JSON array line 1 column 2\.$/,
+  resultCountMismatch: /^resultCountMismatch; location=results; expected=1; observed=0\.$/,
+  missingKnownField: /^missingKnownField; field=candidateId; location=JSON array line 1 column 3\.$/,
+  unknownField: /^unknownField; field=other; location=JSON array line 1 column [1-9]\d*\.$/,
+  invalidEnum: /^invalidEnum; field=status; location=JSON array line 1 column [1-9]\d*\.$/,
+  unknownCandidate: /^adjudication returned an unknown candidate identity; location=results\[\]\.candidateId \(candidate index unavailable\)\.$/,
+};
+
+function correctionParts(user: string) {
+  if (!user.endsWith(ADJUDICATION_CORRECTION_SUFFIX)) return { original: user, feedback: "" };
+  const text = user.slice(0, -ADJUDICATION_CORRECTION_SUFFIX.length);
+  const [original, ...details] = text.split("\n\nValidation: ");
+  if (!details.length) return { original, feedback: "" };
+  const feedback = details[0];
+  if (details.length !== 1 || !Object.values(correctionFeedback).some(pattern => pattern.test(feedback)) ||
+      Buffer.byteLength(text.slice(original.length)) > 256) throw new Error("unexpected correction feedback");
+  return { original, feedback };
+}
+
 function adjudicationResponse(body: string): string | null {
   let request: {
     messages?: Array<{ role?: string; content?: string }>;
@@ -398,8 +422,7 @@ function adjudicationResponse(body: string): string | null {
   ) ?? false;
   if (!isAdjudication) return null;
   const user = request.messages?.findLast((message) => message.role === "user")?.content ?? "{}";
-  const originalUser = user.endsWith(ADJUDICATION_CORRECTION_SUFFIX)
-    ? user.slice(0, -ADJUDICATION_CORRECTION_SUFFIX.length) : user;
+  const { original: originalUser } = correctionParts(user);
   const payload = JSON.parse(originalUser) as {
     candidates?: Array<{
       candidateId?: string;
@@ -2401,7 +2424,10 @@ describe("finite adjudication provenance", () => {
     ] });
     expect(adjudicationResponse(request('{"candidates":[]}'))).toBe("[]");
     expect(adjudicationResponse(request('{"candidates":[]}' + ADJUDICATION_CORRECTION_SUFFIX))).toBe("[]");
-    for (const suffix of [" arbitrary", ADJUDICATION_CORRECTION_SUFFIX + " extra", ADJUDICATION_CORRECTION_SUFFIX.repeat(2)]) {
+    const detail = "\n\nValidation: noArray; location=response (JSON array required).";
+    expect(adjudicationResponse(request('{"candidates":[]}' + detail + ADJUDICATION_CORRECTION_SUFFIX))).toBe("[]");
+    for (const suffix of [" arbitrary", ADJUDICATION_CORRECTION_SUFFIX + " extra", ADJUDICATION_CORRECTION_SUFFIX.repeat(2),
+      detail + " extra" + ADJUDICATION_CORRECTION_SUFFIX, detail.repeat(2) + ADJUDICATION_CORRECTION_SUFFIX]) {
       expect(() => adjudicationResponse(request('{"candidates":[]}' + suffix))).toThrow();
     }
   });
@@ -2534,7 +2560,13 @@ describe("finite adjudication provenance", () => {
             expect(adjudicationRequests.length).toBe(expectedCalls);
             for (const request of adjudicationRequests.slice(1)) {
               const expected = structuredClone(adjudicationRequests[0]);
-              if (corrected) expected.messages.findLast((message: { role?: string }) => message.role === "user").content += ADJUDICATION_CORRECTION_SUFFIX;
+              if (corrected) {
+                const { feedback } = correctionParts(request.messages.findLast((message: { role?: string }) => message.role === "user").content);
+                const reason = phase === "semantic-retry" ? "unknownCandidate" : mode === "syntaxThenUnknown" ? "noArray" : mode;
+                expect(feedback).toMatch(correctionFeedback[reason]);
+                expected.messages.findLast((message: { role?: string }) => message.role === "user").content +=
+                  "\n\nValidation: " + feedback + ADJUDICATION_CORRECTION_SUFFIX;
+              }
               expect(request).toEqual(expected);
             }
             expect(evaluation.diagnostics?.adjudication.attempts).toBe(expectedCalls);
